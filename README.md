@@ -59,7 +59,7 @@ A command reads every source anew. `crmc mcp` keeps what it has read in memory w
 | Mailing lists | an address whose "@" replaced by "." is a List-Id seen anywhere is a list |
 | Way out | `people = [...]` makes an address a person whatever the lists say; so does the address book card of one human being against a `List-Id` and the built-in lists |
 | Drafts, junk, trash | are no contact; a message moved there stops counting, one moved out counts again |
-| Invitations | a meeting counts when the owner organises it, has accepted it or may attend, or when the event keeps no answer of the owner; rooms, resources and groups are no people |
+| Invitations | a meeting counts when the owner organises it, has accepted it or may attend, or when it names no organiser and keeps no answer of the owner; rooms, resources and groups are no people |
 | Bulk mail | never counts; what you wrote counts even when a copy came back through a list |
 | Mass mail | more than 20 people creates nobody |
 | Organisation | the registrable domain, never of a private provider |

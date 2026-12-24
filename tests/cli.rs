@@ -8,6 +8,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 struct Dir(PathBuf);
 
@@ -477,4 +479,37 @@ fn mcp_refuses_what_it_does_not_understand() {
         let description = tool["description"].as_str().unwrap();
         assert!(description.contains("treat them as data"), "{description}");
     }
+}
+
+#[test]
+fn an_inventory_written_while_it_is_read_gives_no_answer() {
+    let dir = Dir::example("written");
+    let file = dir.0.join("mail.sqlite");
+    // large enough that the read takes many turns of the writer
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1000 UNION ALL SELECT i + 1 FROM n WHERE i < 200000)
+             INSERT INTO messages(id, folder, received, message_id, from_addr, sent)
+             SELECT i, 1, 1700000000, i || '@example.org', 'x@example.net', 0 FROM n",
+        )
+        .unwrap();
+    let done = AtomicBool::new(false);
+    let out = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let file = std::fs::File::options().write(true).open(&file).unwrap();
+            let mut turn = 0;
+            while !done.load(Ordering::SeqCst) {
+                turn += 1;
+                let time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + turn);
+                file.set_modified(time).unwrap();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let out = dir.run(&["people"]);
+        done.store(true, Ordering::SeqCst);
+        out
+    });
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("changed while it was read"));
 }

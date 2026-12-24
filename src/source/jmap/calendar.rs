@@ -179,7 +179,7 @@ impl Jmap {
                             .is_some_and(|o| o.eq_ignore_ascii_case(&address_of))
                         && p["participationStatus"]
                             .as_str()
-                            .is_some_and(|s| s != "accepted" && s != "tentative"),
+                            .map_or(organizer.is_some(), |s| s != "accepted" && s != "tentative"),
                 })
             })
             .collect();

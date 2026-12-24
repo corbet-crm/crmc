@@ -103,6 +103,7 @@ const RECIPIENTS: &str =
     "SELECT message, address FROM recipients WHERE field IN ('to', 'cc', 'bcc') ORDER BY message";
 
 pub fn read(name: &str, path: &Path) -> Result<Input> {
+    let before = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     let db = open(path)?;
     let mut messages: Vec<Message> = Vec::new();
     let mut at: HashMap<i64, usize> = HashMap::new();
@@ -138,6 +139,12 @@ pub fn read(name: &str, path: &Path) -> Result<Input> {
                 address,
             });
         }
+    }
+    // read without a lock: a survey may have written into the file meanwhile
+    if std::fs::metadata(path).and_then(|m| m.modified()).ok() != before {
+        return Err(Error(
+            "the inventory changed while it was read; ask again".into(),
+        ));
     }
     Ok(Input {
         messages,

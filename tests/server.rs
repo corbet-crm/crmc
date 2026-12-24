@@ -428,6 +428,15 @@ impl Account {
         invitation["organizerCalendarAddress"] = json!("mailto:fred@example.net");
         invitation["participants"]["o"] = json!({"@type": "Participant", "name": "Fred",
             "calendarAddress": "mailto:fred@example.net", "roles": {"owner": true}});
+        // one that carries no answer of the owner at all
+        let mut silent = invitation.clone();
+        silent["uid"] = json!("silent@example.test");
+        silent["start"] = json!("2025-02-05T10:00:00");
+        silent["organizerCalendarAddress"] = json!("mailto:gil@example.net");
+        silent["participants"] = json!({
+            "o": {"@type": "Participant", "calendarAddress": format!("mailto:{OWNER}"), "roles": {"attendee": true}},
+            "g": {"@type": "Participant", "name": "Gil", "calendarAddress": "mailto:gil@example.net",
+                  "roles": {"owner": true}}});
         // a meeting of the owner with nothing but a room, a projector and a list
         let mut things = event(
             "room@example.test",
@@ -448,6 +457,7 @@ impl Account {
                 weekly,
                 cancelled,
                 invitation,
+                silent,
                 things,
                 event(
                     "no@example.test",
