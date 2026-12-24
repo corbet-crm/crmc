@@ -71,13 +71,21 @@ fn a_large_mailbox() {
     let took = start.elapsed();
     assert!(status.success());
     // the largest resident set of any finished child, in KiB; this test has one child
-    let peak = unsafe {
+    let (peak, cpu) = unsafe {
         let mut usage: libc::rusage = std::mem::zeroed();
         assert_eq!(libc::getrusage(libc::RUSAGE_CHILDREN, &mut usage), 0);
-        usage.ru_maxrss
+        let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+        (
+            usage.ru_maxrss,
+            seconds(usage.ru_utime) + seconds(usage.ru_stime),
+        )
     };
-    println!("150,000 messages: {took:?}, {} MB", peak / 1024);
+    println!(
+        "150,000 messages: {took:?}, {cpu:.1} s of processor time, {} MB",
+        peak / 1024
+    );
     std::fs::remove_dir_all(&dir).unwrap();
-    assert!(took.as_secs_f64() < 5.0);
+    // processor time, not the clock: a busy machine must not fail the test
+    assert!(cpu < 6.0);
     assert!(peak < 500 * 1024);
 }

@@ -45,6 +45,8 @@ Everywhere: `--json` for a versioned shape (`"version": 1`), `--config FILE`, `-
 
 For `jmap`: `url` (https; plain http to this machine only), `user`, `password` as `env:NAME` or `file:PATH` (never the password itself), and `accounts`, the names of the accounts to read.
 
+Trash is left out, the owner's own sent mail included, so that an answer does not change on the day a server empties it.
+
 A command reads every source anew. `crmc mcp` keeps what it has read in memory while it runs, never on disk, and asks only for what changed: a mail server by the changes since the last read (one request per account when there are none; when it cannot say what changed, that part is read again, and a calendar with any change is read again as a whole), an inventory file when its size, time or inode (or that of its write-ahead log) differ. When a source cannot be read, there is no answer (`check` says why).
 
 ## The rules
