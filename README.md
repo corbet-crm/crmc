@@ -1,5 +1,9 @@
 # crmc
 
+<!-- ccid:security:begin (rendered by ccid render; do not edit by hand) -->
+**Security and dependencies:** watched by Renovate (with OSV vulnerability alerts); an update is merged only when its tests pass. See the [security policy](SECURITY.md).
+<!-- ccid:security:end -->
+
 The command line of the CRM family (the `c` letter): who your people are, when you last had contact, and whom you have lost touch with. It only reads: nothing is stored, nothing is changed anywhere, no model is involved. The rules live in [`crml`](https://git.corbet.ch/corbet-crm/crml).
 
 ## First example
