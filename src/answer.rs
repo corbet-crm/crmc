@@ -55,7 +55,7 @@ impl Crm {
     fn book(&self) -> Result<Book> {
         let mut input = Input::default();
         for s in &self.config.source {
-            input.extend(source::read(s)?.input);
+            input.extend(source::read(s, self.now)?.input);
         }
         Ok(Book::build(input, &self.rules, self.now))
     }
@@ -275,7 +275,7 @@ impl Crm {
         let mut input = Input::default();
         let mut sources = Vec::new();
         for s in &self.config.source {
-            sources.push(match source::read(s) {
+            sources.push(match source::read(s, self.now) {
                 Ok(read) => {
                     let entry = described(s, &read.input, &read.notes);
                     input.extend(read.input);

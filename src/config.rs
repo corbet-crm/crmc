@@ -22,7 +22,6 @@ pub enum SourceConfig {
     /// A file written by `cmli survey`.
     Inventory { name: String, path: PathBuf },
     /// A JMAP server: mail headers, calendar events and address book cards.
-    #[allow(dead_code)]
     Jmap {
         name: String,
         url: String,

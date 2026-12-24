@@ -9,6 +9,7 @@ readme = "README.md"
 
 [dependencies]
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+cmll = { path = "../par-cmll" }
 crml = { path = "../par-crml" }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

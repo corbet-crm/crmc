@@ -40,6 +40,9 @@ Everywhere: `--json` for a versioned shape (`"version": 1`), `--config FILE`, `-
 | Source kind | Reads |
 |---|---|
 | `inventory` | a file written by `cmli survey` (SQLite, opened read only): headers of an old mailbox. No names. Drafts and junk are left out |
+| `jmap` | a mail server: mail headers (never a body), calendar events with every past occurrence of recurring ones, address book cards. Through the shared client [`cmll`](https://git.corbet.ch/corbet-mail/cmll) in its read-only mode. Drafts and junk are left out |
+
+For `jmap`: `url` (https; plain http to this machine only), `user`, `password` as `env:NAME` or `file:PATH` (never the password itself), and `accounts`, the names of the accounts to read.
 
 Every source is read anew for every answer. When one cannot be read, there is no answer (`check` says why).
 
@@ -62,6 +65,8 @@ cargo build --release --locked
 cargo test --locked
 cargo test --release --test load -- --ignored --nocapture   # 150,000 messages: time and memory
 ```
+
+The test on a real server needs `CRMC_TEST_STALWART` (the Stalwart server program) and `CRMC_TEST_STALWART_CLI`; without them it says that it is skipped. It starts a throwaway server on this machine and checks that reading changes no state.
 
 ## Licence
 

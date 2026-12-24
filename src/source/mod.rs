@@ -4,9 +4,10 @@
 //! The configured sources: each gives an [`Input`], and the subjects of its things when asked.
 
 mod inventory;
+mod jmap;
 
 use crate::config::SourceConfig;
-use crate::error::{Error, Result, error};
+use crate::error::{Error, Result};
 use crml::Input;
 use std::collections::HashMap;
 
@@ -22,13 +23,27 @@ fn named(source: &SourceConfig, e: Error) -> Error {
     Error(format!("source {}: {e}", source.name()))
 }
 
-pub fn read(source: &SourceConfig) -> Result<Read> {
+pub fn read(source: &SourceConfig, now: i64) -> Result<Read> {
     let read = match source {
         SourceConfig::Inventory { name, path } => inventory::read(name, path).map(|input| Read {
             input,
             notes: Vec::new(),
         }),
-        SourceConfig::Jmap { .. } => error("the jmap source is not built yet"),
+        SourceConfig::Jmap {
+            name,
+            url,
+            user,
+            password,
+            accounts,
+        } => jmap::Jmap {
+            name,
+            url,
+            user,
+            password,
+            accounts,
+        }
+        .read(now)
+        .map(|(input, notes)| Read { input, notes }),
     };
     read.map_err(|e| named(source, e))
 }
@@ -37,7 +52,20 @@ pub fn read(source: &SourceConfig) -> Result<Read> {
 pub fn subjects(source: &SourceConfig, ids: &[&str]) -> Result<HashMap<String, String>> {
     let found = match source {
         SourceConfig::Inventory { path, .. } => inventory::subjects(path, ids),
-        SourceConfig::Jmap { .. } => error("the jmap source is not built yet"),
+        SourceConfig::Jmap {
+            name,
+            url,
+            user,
+            password,
+            accounts,
+        } => jmap::Jmap {
+            name,
+            url,
+            user,
+            password,
+            accounts,
+        }
+        .subjects(ids),
     };
     found.map_err(|e| named(source, e))
 }
