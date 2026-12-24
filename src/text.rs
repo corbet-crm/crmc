@@ -192,6 +192,15 @@ fn check(v: &Value) -> String {
         }
     }
     let _ = writeln!(out, "people: {}", text(&v["people"]));
+    let counts: Vec<String> = ["list", "role", "relay", "pattern", "mass"]
+        .iter()
+        .map(|rule| format!("{rule} {}", text(&v["left_out"][*rule])))
+        .collect();
+    let _ = writeln!(
+        out,
+        "addresses left out by rule (crmc people --left-out): {}",
+        counts.join(", ")
+    );
     let undeclared = joined(&v["sent_from_undeclared_addresses"], ", ");
     if !undeclared.is_empty() {
         let _ = writeln!(
@@ -205,6 +214,12 @@ fn check(v: &Value) -> String {
 pub fn render(answer: &Value) -> String {
     match answer["answer"].as_str() {
         Some("people") => people(&answer["people"]),
+        Some("left_out") => table(
+            &["address", "rule"],
+            list(&answer["left_out"])
+                .map(|l| vec![text(&l["address"]), text(&l["reason"])])
+                .collect(),
+        ),
         Some("candidates") => format!("Several people match:\n{}", people(&answer["people"])),
         Some("person") => person(&answer["person"]),
         Some("orgs") => orgs(&answer["organisations"]),

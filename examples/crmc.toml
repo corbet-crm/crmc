@@ -4,6 +4,7 @@
 [rules]
 own = ["me@example.org"]          # every plus form of it too
 # same = [["ann@roofing.example.com", "ann@example.net"]]
+# people = ["mail@jane.example.com"]   # persons whatever the lists say
 # roles = ["frontdesk"]           # further role names (in front of the @)
 # relays = ["*@relay.example.com"]
 # not_people = ["*@robots.example.com"]

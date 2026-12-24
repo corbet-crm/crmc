@@ -28,7 +28,8 @@ name  address                  organisation  first       last        sent  recv 
 | `crmc person WHO [--subjects]` | everything about one person and the timeline, as pointers to the source; subjects are read at the source only when asked. Exit code 2 and a list when several people match |
 | `crmc orgs` | organisations with their people |
 | `crmc duplicates` | addresses that may be one person, with the reason |
-| `crmc check` | tries every configured source and says what it can read; also the addresses that sent mail but are not declared as own |
+| `crmc people --left-out [--find TEXT]` | instead of people: the addresses written to or met that a rule keeps out, each with the rule (`list`, `role`, `relay`, `pattern`, `mass`) |
+| `crmc check` | tries every configured source and says what it can read; how many addresses each rule kept out; the addresses that sent mail but are not declared as own |
 | `crmc mcp` | the same questions for agents, over MCP on standard input and output (tools `people`, `person`, `orgs`, `duplicates`, `check`) |
 
 Everywhere: `--json` for a versioned shape (`"version": 1`), `--config FILE`, `--now YYYY-MM-DD` to answer as of a day.
@@ -52,8 +53,10 @@ Every source is read anew for every answer. When one cannot be read, there is no
 |---|---|
 | Who becomes a person | somebody you wrote to, or met in an event with both of you in it. Received mail alone creates nobody |
 | Own addresses | declared under `own`, with every plus form |
-| Not a person | role names (info, support, noreply, ...), marketplace and ticket relays, declared patterns |
-| Bulk mail | never counts |
+| Not a person | role names (info, support, noreply, ...; English, German, French, Italian), marketplace and ticket relays, declared patterns |
+| Mailing lists | an address whose "@" replaced by "." is a List-Id seen anywhere is a list |
+| Way out | `people = [...]` makes an address a person whatever the lists say; so does the address book card of one human being against the built-in lists |
+| Bulk mail | never counts; what you wrote counts even when a copy came back through a list |
 | Mass mail | more than 20 people creates nobody |
 | Organisation | the registrable domain, never of a private provider |
 | Same person | declared under `same`, or one address book card; the same full name is only a suggestion |

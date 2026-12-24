@@ -181,7 +181,7 @@ impl Jmap<'_> {
                     from: boxes("from"),
                     recipients,
                     sent: within(&sent),
-                    list_id: !email["header:List-Id:asRaw"].is_null(),
+                    list_id: text("header:List-Id:asRaw"),
                     list_unsubscribe: !email["header:List-Unsubscribe:asRaw"].is_null(),
                     precedence: text("header:Precedence:asText"),
                     auto_submitted: text(AUTO),

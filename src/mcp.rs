@@ -26,6 +26,7 @@ fn tools() -> Value {
             json!({"quiet": {"type": "string", "description": "no contact for this long: 30d, 8w, 12m, 2y"},
                     "min": {"type": "integer", "minimum": 0}, "org": text, "find": text,
                     "sort": {"type": "string", "enum": ["last", "count", "name"]},
+                    "left_out": {"type": "boolean", "description": "instead: the addresses a rule keeps from being a person, with the rule"},
                     "limit": {"type": "integer", "minimum": 1}}),
             &[]
         ),
@@ -67,11 +68,18 @@ fn call(crm: &Crm, name: &str, args: &Value) -> Result<Value> {
                 min: args["min"].as_u64().map(|n| n as usize),
                 org: string("org"),
                 find: string("find"),
+                left_out: args["left_out"].as_bool().unwrap_or(false),
                 sort,
             })?;
-            if let (Some(limit), Some(rows)) =
-                (args["limit"].as_u64(), answer["people"].as_array_mut())
-            {
+            if let (Some(limit), Some(rows)) = (
+                args["limit"].as_u64(),
+                answer[if args["left_out"] == true {
+                    "left_out"
+                } else {
+                    "people"
+                }]
+                .as_array_mut(),
+            ) {
                 let total = rows.len();
                 rows.truncate(limit as usize);
                 answer["total"] = json!(total);

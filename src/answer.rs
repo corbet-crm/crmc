@@ -6,7 +6,7 @@
 use crate::config::{Config, SourceConfig};
 use crate::error::{Error, Result};
 use crate::source;
-use crml::{Book, Direction, Input, Kind, Person, Rules, time};
+use crml::{Book, Direction, Input, Kind, LeftOut, Person, Reason, Rules, time};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -35,6 +35,9 @@ pub struct PeopleQuery {
     /// Only people whose name, address or organisation holds this text.
     #[arg(long)]
     pub find: Option<String>,
+    /// Instead: the addresses a rule keeps from being a person, each with the rule (--find applies).
+    #[arg(long)]
+    pub left_out: bool,
     #[arg(long, value_enum, default_value_t)]
     pub sort: Sort,
 }
@@ -69,6 +72,9 @@ impl Crm {
                 None => None,
             };
         let book = self.book()?;
+        if q.left_out {
+            return Ok(left_out(&book, q.find.as_deref()));
+        }
         let org_names = org_names(&book);
         let has = |text: &Option<String>, needle: &str| {
             text.as_deref()
@@ -289,8 +295,49 @@ impl Crm {
         let ok = sources.iter().all(|s| s["ok"] == true);
         let book = Book::build(input, &self.rules, self.now);
         json!({"version": VERSION, "answer": "check", "ok": ok, "sources": sources,
-               "people": book.persons.len(), "sent_from_undeclared_addresses": book.undeclared_own})
+               "people": book.persons.len(), "left_out": kept_out_counts(&book),
+               "sent_from_undeclared_addresses": book.undeclared_own})
     }
+}
+
+/// The name of a rule, as configurations and answers write it.
+fn rule(reason: Reason) -> &'static str {
+    match reason {
+        Reason::List => "list",
+        Reason::Role => "role",
+        Reason::Relay => "relay",
+        Reason::Pattern => "pattern",
+        Reason::Mass => "mass",
+    }
+}
+
+fn left_out(book: &Book, find: Option<&str>) -> Value {
+    let find = find.map(str::to_lowercase);
+    let rows: Vec<Value> = book
+        .left_out
+        .iter()
+        .filter(|l| find.as_ref().is_none_or(|f| l.address.contains(f)))
+        .map(|LeftOut { address, reason }| json!({"address": address, "reason": rule(*reason)}))
+        .collect();
+    json!({"version": VERSION, "answer": "left_out", "left_out": rows})
+}
+
+/// How many addresses each rule kept out, every rule named.
+fn kept_out_counts(book: &Book) -> Value {
+    [
+        Reason::List,
+        Reason::Role,
+        Reason::Relay,
+        Reason::Pattern,
+        Reason::Mass,
+    ]
+    .into_iter()
+    .map(|r| {
+        let n = book.left_out.iter().filter(|l| l.reason == r).count();
+        (rule(r).to_owned(), json!(n))
+    })
+    .collect::<serde_json::Map<_, _>>()
+    .into()
 }
 
 fn described(s: &SourceConfig, input: &Input, notes: &[String]) -> Value {

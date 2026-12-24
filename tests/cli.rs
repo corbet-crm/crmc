@@ -189,6 +189,42 @@ fn orgs_duplicates_and_check() {
 }
 
 #[test]
+fn what_a_rule_keeps_out_is_counted_and_listed() {
+    let dir = Dir::example("leftout");
+    let check = dir.json(&["check"]);
+    assert_eq!(
+        check["left_out"],
+        json!({"list": 0, "role": 1, "relay": 0, "pattern": 0, "mass": 0})
+    );
+    assert!(dir.text(&["check"]).contains("role 1"));
+    let answer = dir.json(&["people", "--left-out"]);
+    assert_eq!(answer["answer"], "left_out");
+    assert_eq!(
+        answer["left_out"],
+        json!([{"address": "info@roofing.example.com", "reason": "role"}])
+    );
+    assert!(
+        dir.text(&["people", "--left-out"])
+            .contains("info@roofing.example.com  role")
+    );
+    assert_eq!(
+        dir.json(&["people", "--left-out", "--find", "bo"])["left_out"],
+        json!([])
+    );
+
+    // a list id in the file makes the address of the list no person
+    rusqlite::Connection::open(dir.0.join("mail.sqlite"))
+        .unwrap()
+        .execute_batch("UPDATE messages SET list_id = 'bo.example.net' WHERE id = 5")
+        .unwrap();
+    assert_eq!(
+        addresses(&dir.json(&["people"])),
+        ["ann@roofing.example.com"]
+    );
+    assert_eq!(dir.json(&["check"])["left_out"]["list"], 1);
+}
+
+#[test]
 fn a_refused_configuration_is_not_quoted() {
     let dir = Dir::new("config");
     for text in [

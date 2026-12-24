@@ -38,7 +38,7 @@ fn open(path: &Path) -> Result<Connection> {
 
 /// Drafts were never sent; junk is no contact.
 const MESSAGES: &str = "
-SELECT m.id, m.received, m.from_addr, m.list_id IS NOT NULL, m.list_unsub, m.precedence, m.auto_submitted,
+SELECT m.id, m.received, m.from_addr, m.list_id, m.list_unsub, m.precedence, m.auto_submitted,
        m.sent, m.message_id
 FROM messages m JOIN folders f ON f.id = m.folder
 WHERE COALESCE(f.role, '') NOT IN ('drafts', 'junk')

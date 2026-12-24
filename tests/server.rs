@@ -386,6 +386,7 @@ fn a_server_is_read_and_left_as_it_was() {
     // seven mails, without the draft and the junk
     assert_eq!(check["sources"][0]["messages"], 5, "{check}");
     assert_eq!(check["sources"][0]["cards"], 1);
+    assert_eq!(check["left_out"]["list"], 0, "{check}");
 
     let people = run(&["people", "--sort", "name"]);
     let names: Vec<&str> = people["people"]
