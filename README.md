@@ -40,12 +40,12 @@ Everywhere: `--json` for a versioned shape (`"version": 1`), `--config FILE`, `-
 
 | Source kind | Reads |
 |---|---|
-| `inventory` | a file written by `cmli survey` (SQLite, opened read only): headers of an old mailbox. No names. Drafts and junk are left out |
-| `jmap` | a mail server: mail headers (never a body), calendar events with every past occurrence of recurring ones, address book cards. Through the shared client [`cmll`](https://git.corbet.ch/corbet-mail/cmll) in its read-only mode. Drafts and junk are left out |
+| `inventory` | a file written by `cmli survey` (SQLite, opened read only): headers of an old mailbox. No names. Drafts, junk and trash are left out |
+| `jmap` | a mail server: mail headers (never a body), calendar events with every past occurrence of recurring ones, address book cards. Through the shared client [`cmll`](https://git.corbet.ch/corbet-mail/cmll) in its read-only mode. Drafts, junk and trash are left out |
 
 For `jmap`: `url` (https; plain http to this machine only), `user`, `password` as `env:NAME` or `file:PATH` (never the password itself), and `accounts`, the names of the accounts to read.
 
-Every source is read anew for every answer. When one cannot be read, there is no answer (`check` says why).
+A command reads every source anew. `crmc mcp` keeps what it has read in memory while it runs, never on disk, and asks only for what changed: a mail server by the changes since the last read (one request per account when there are none; when it cannot say what changed, that part is read again, and a calendar with any change is read again as a whole), an inventory file when its size, time or inode (or that of its write-ahead log) differ. When a source cannot be read, there is no answer (`check` says why).
 
 ## The rules
 
@@ -56,6 +56,7 @@ Every source is read anew for every answer. When one cannot be read, there is no
 | Not a person | role names (info, support, noreply, ...; English, German, French, Italian), marketplace and ticket relays, declared patterns |
 | Mailing lists | an address whose "@" replaced by "." is a List-Id seen anywhere is a list |
 | Way out | `people = [...]` makes an address a person whatever the lists say; so does the address book card of one human being against the built-in lists |
+| Drafts, junk, trash | are no contact; a message moved there stops counting, one moved out counts again |
 | Bulk mail | never counts; what you wrote counts even when a copy came back through a list |
 | Mass mail | more than 20 people creates nobody |
 | Organisation | the registrable domain, never of a private provider |

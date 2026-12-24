@@ -53,7 +53,7 @@ fn tools() -> Value {
     ])
 }
 
-fn call(crm: &Crm, name: &str, args: &Value) -> Result<Value> {
+fn call(crm: &mut Crm, name: &str, args: &Value) -> Result<Value> {
     let string = |key: &str| args[key].as_str().map(str::to_owned);
     Ok(match name {
         "people" => {
@@ -100,7 +100,7 @@ fn call(crm: &Crm, name: &str, args: &Value) -> Result<Value> {
 }
 
 /// The answer to one message; `None` for a notification.
-fn handle(crm: &Crm, message: &Value) -> Option<Value> {
+fn handle(crm: &mut Crm, message: &Value) -> Option<Value> {
     let id = message.get("id")?.clone();
     let failed = |code: i64, text: &str| {
         Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": text}}))

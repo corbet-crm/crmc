@@ -4,7 +4,7 @@
 //! The command line and MCP on the made-up mailbox of `examples/`.
 
 use serde_json::{Value, json};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -222,6 +222,47 @@ fn what_a_rule_keeps_out_is_counted_and_listed() {
         ["ann@roofing.example.com"]
     );
     assert_eq!(dir.json(&["check"])["left_out"]["list"], 1);
+}
+
+#[test]
+fn a_long_running_server_reads_a_changed_file_again() {
+    let dir = Dir::example("changed");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_crmc"))
+        .args(["--config", "crmc.toml", "--now", "2026-06-01", "mcp"])
+        .current_dir(&dir.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut people = || -> Value {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                             "params": {"name": "people", "arguments": {}}});
+        writeln!(input, "{request}").unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let answer: Value = serde_json::from_str(&line).unwrap();
+        serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(people(), dir.json(&["people"]));
+    assert_eq!(
+        addresses(&people()),
+        ["bo@example.net", "ann@roofing.example.com"]
+    );
+    // a writer that keeps its log open, as a survey does
+    let db = rusqlite::Connection::open(dir.0.join("mail.sqlite")).unwrap();
+    db.execute_batch("PRAGMA journal_mode = WAL; DELETE FROM recipients WHERE message IN (3, 8);")
+        .unwrap();
+    assert_eq!(addresses(&people()), ["ann@roofing.example.com"]);
+    db.execute_batch("INSERT INTO recipients VALUES (8, 'to', 'new@example.net')")
+        .unwrap();
+    assert_eq!(
+        addresses(&people()),
+        ["new@example.net", "ann@roofing.example.com"]
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
 }
 
 #[test]

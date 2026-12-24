@@ -9,10 +9,12 @@
 
 use cmll::{AccountId, Client, Login, Secret, Set};
 use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const ADMIN_PASSWORD: &str = "throwaway-admin-pw";
@@ -49,6 +51,64 @@ struct Server {
     child: Child,
     dir: PathBuf,
     url: String,
+    /// Requests that went through the proxy.
+    requests: Arc<AtomicUsize>,
+    /// While set, every state a client asks changes from is turned into one the server never gave.
+    forget: Arc<AtomicBool>,
+}
+
+/// Passes connections on, counting requests: the server advertises this address, so everything goes here.
+fn proxy(listen: TcpListener, to: u16, requests: Arc<AtomicUsize>, forget: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        for client in listen.incoming() {
+            let Ok(mut client) = client else { return };
+            let Ok(mut server) = TcpStream::connect(("127.0.0.1", to)) else {
+                continue;
+            };
+            let (mut back_from, mut back_to) =
+                (server.try_clone().unwrap(), client.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut back_from, &mut back_to);
+                let _ = back_to.shutdown(std::net::Shutdown::Write);
+            });
+            let (requests, forget) = (requests.clone(), forget.clone());
+            std::thread::spawn(move || {
+                let mut buffer = vec![0; 1 << 20];
+                loop {
+                    let n = match client.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    let chunk = &mut buffer[..n];
+                    let line = b"HTTP/1.1\r\n";
+                    requests.fetch_add(
+                        chunk.windows(line.len()).filter(|w| w == line).count(),
+                        Ordering::SeqCst,
+                    );
+                    if forget.load(Ordering::SeqCst) {
+                        unknown_states(chunk);
+                    }
+                    if server.write_all(chunk).is_err() {
+                        break;
+                    }
+                }
+                let _ = server.shutdown(std::net::Shutdown::Write);
+            });
+        }
+    });
+}
+
+/// Overwrites the value of every `sinceState`, keeping the length of the request.
+fn unknown_states(chunk: &mut [u8]) {
+    let key = b"\"sinceState\":\"";
+    let mut at = 0;
+    while let Some(found) = chunk[at..].windows(key.len()).position(|w| w == key) {
+        at += found + key.len();
+        while at < chunk.len() && chunk[at] != b'"' {
+            chunk[at] = b'!';
+            at += 1;
+        }
+    }
 }
 
 /// Waits until this child answers on its port; a child that ended is a failure, not a slow start.
@@ -69,9 +129,9 @@ fn wait_for(child: &mut Child, port: u16, log: &Path) {
 
 impl Server {
     fn start(stalwart: &Path, cli: &Path) -> Server {
-        let (setup, port) = (next_port(), next_port());
-        let dir =
-            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("stalwart-{}", std::process::id()));
+        let (setup, port, front) = (next_port(), next_port(), next_port());
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("stalwart-{}-{port}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("server.log");
@@ -139,10 +199,58 @@ impl Server {
             String::from_utf8_lossy(&out.stderr),
             String::from_utf8_lossy(&out.stdout)
         );
-        let url = format!("http://127.0.0.1:{port}");
+        let url = format!("http://127.0.0.1:{front}");
+        let (requests, forget) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let listen = TcpListener::bind(("127.0.0.1", front)).unwrap();
+        proxy(listen, port, requests.clone(), forget.clone());
         let mut child = spawn(&[("STALWART_PUBLIC_URL", url.clone())]);
         wait_for(&mut child, port, &log);
-        Server { child, dir, url }
+        Server {
+            child,
+            dir,
+            url,
+            requests,
+            forget,
+        }
+    }
+
+    fn owner(&self) -> Account {
+        let login = Login::basic(&self.url, OWNER, Secret::new(PASSWORD));
+        let client = Client::connect(&login).unwrap();
+        let id = client.account(OWNER).unwrap();
+        Account { client, id }
+    }
+
+    /// Writes `crmc.toml` and the password it names.
+    fn configure(&self) {
+        std::fs::write(self.dir.join("password"), format!("{PASSWORD}\n")).unwrap();
+        let config = format!(
+            "[rules]\nown = [\"{OWNER}\"]\n[[source]]\nname = \"server\"\nkind = \"jmap\"\nurl = \"{}\"\nuser = \"{OWNER}\"\npassword = \"file:password\"\naccounts = [\"{OWNER}\"]\n",
+            self.url
+        );
+        std::fs::write(self.dir.join("crmc.toml"), config).unwrap();
+    }
+
+    fn crmc(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_crmc"));
+        command
+            .args(["--config", "crmc.toml", "--now", "2026-06-01"])
+            .current_dir(&self.dir);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Value {
+        let out = self.crmc().arg("--json").args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
     }
 }
 
@@ -352,33 +460,11 @@ fn a_server_is_read_and_left_as_it_was() {
         return;
     };
     let server = Server::start(&stalwart, &cli);
-    let client = Client::connect(&Login::basic(&server.url, OWNER, Secret::new(PASSWORD))).unwrap();
-    let id = client.account(OWNER).unwrap();
-    let account = Account { client, id };
+    let account = server.owner();
     account.fill();
-
+    server.configure();
     let password = server.dir.join("password");
-    std::fs::write(&password, format!("{PASSWORD}\n")).unwrap();
-    let config = format!(
-        "[rules]\nown = [\"{OWNER}\"]\n[[source]]\nname = \"server\"\nkind = \"jmap\"\nurl = \"{}\"\nuser = \"{OWNER}\"\npassword = \"file:password\"\naccounts = [\"{OWNER}\"]\n",
-        server.url
-    );
-    std::fs::write(server.dir.join("crmc.toml"), config).unwrap();
-    let run = |args: &[&str]| -> Value {
-        let out = Command::new(env!("CARGO_BIN_EXE_crmc"))
-            .args(["--config", "crmc.toml", "--now", "2026-06-01", "--json"])
-            .args(args)
-            .current_dir(&server.dir)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&out.stderr),
-            String::from_utf8_lossy(&out.stdout)
-        );
-        serde_json::from_slice(&out.stdout).unwrap()
-    };
+    let run = |args: &[&str]| server.run(args);
     let before = account.states();
 
     let check = run(&["check"]);
@@ -449,4 +535,210 @@ fn a_server_is_read_and_left_as_it_was() {
         !error.contains("wrong-password") && !error.contains("example.test"),
         "{error}"
     );
+}
+
+/// A running `crmc mcp`.
+struct Mcp {
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    asked: u32,
+}
+
+impl Mcp {
+    fn start(server: &Server) -> Mcp {
+        let mut child = server
+            .crmc()
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        Mcp {
+            child,
+            input,
+            output,
+            asked: 0,
+        }
+    }
+
+    fn ask(&mut self, tool: &str, arguments: Value) -> Value {
+        self.asked += 1;
+        let request = json!({"jsonrpc": "2.0", "id": self.asked, "method": "tools/call",
+                             "params": {"name": tool, "arguments": arguments}});
+        writeln!(self.input, "{request}").unwrap();
+        let mut line = String::new();
+        self.output.read_line(&mut line).unwrap();
+        let answer: Value = serde_json::from_str(&line).unwrap();
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(answer["result"]["isError"], false, "{text}");
+        serde_json::from_str(text).unwrap()
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The long-running answers and those of a fresh process.
+fn same(mcp: &mut Mcp, server: &Server, after: &str) -> Value {
+    let people = mcp.ask("people", json!({"sort": "name"}));
+    assert_eq!(
+        people,
+        server.run(&["people", "--sort", "name"]),
+        "after {after}"
+    );
+    for person in people["people"].as_array().unwrap() {
+        let who = person["address"].as_str().unwrap();
+        assert_eq!(
+            mcp.ask("person", json!({"who": who, "subjects": true})),
+            server.run(&["person", who, "--subjects"]),
+            "after {after}"
+        );
+    }
+    assert_eq!(
+        mcp.ask("orgs", json!({})),
+        server.run(&["orgs"]),
+        "after {after}"
+    );
+    people
+}
+
+fn counts(people: &Value, name: &str) -> (u64, u64, u64) {
+    let p = people["people"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == name);
+    let n = |key: &str| p.map_or(0, |p| p[key].as_u64().unwrap());
+    (n("sent"), n("received"), n("meetings"))
+}
+
+impl Account {
+    fn ids(&self, object: &str) -> Vec<String> {
+        self.client
+            .ids(&self.id, object, Value::Null, Value::Null)
+            .unwrap()
+    }
+
+    /// The id of the one object whose property is this.
+    fn find(&self, object: &str, property: &str, value: &str) -> String {
+        let got = self
+            .client
+            .get(&self.id, object, &self.ids(object), &["id", property])
+            .unwrap();
+        let mut found = got.list.iter().filter(|o| o[property] == value);
+        let id = found.next().unwrap()["id"].as_str().unwrap().to_owned();
+        assert!(found.next().is_none(), "two have {value}");
+        id
+    }
+
+    fn update(&self, object: &str, id: &str, patch: Value) {
+        let mut change = Set::default();
+        change.update.insert(id.into(), patch);
+        let answer = self.client.set(&self.id, object, change).unwrap();
+        assert!(answer.complete(), "{object}: {answer:?}");
+    }
+
+    fn destroy(&self, object: &str, id: &str) {
+        let mut change = Set::default();
+        change.destroy.push(id.into());
+        let answer = self.client.set(&self.id, object, change).unwrap();
+        assert!(answer.complete(), "{object}: {answer:?}");
+    }
+}
+
+#[test]
+fn a_running_server_follows_the_changes() {
+    let Some((stalwart, cli)) = tools() else {
+        return;
+    };
+    let server = Server::start(&stalwart, &cli);
+    let account = server.owner();
+    account.fill();
+    server.configure();
+    let folders = cmll::mail::folders(&account.client, &account.id).unwrap();
+    let folder = |role: &str| folders.by_role(role).unwrap().id.clone();
+    let into = |role: &str| json!({"mailboxIds": {folder(role): true}});
+
+    let mut mcp = Mcp::start(&server);
+    let first = same(&mut mcp, &server, "the start");
+    assert_eq!(counts(&first, "Ann Example"), (1, 2, 1));
+    let unchanged = |mcp: &mut Mcp| {
+        let before = server.requests.load(Ordering::SeqCst);
+        mcp.ask("people", json!({}));
+        server.requests.load(Ordering::SeqCst) - before
+    };
+    assert_eq!(
+        unchanged(&mut mcp),
+        1,
+        "one request for an account where nothing changed"
+    );
+
+    let ann = json!({"name": "Ann Example", "email": "ann@roofing.example.com"});
+    let owner = json!([{"name": "The Owner", "email": OWNER}]);
+    account.create("Email", vec![json!({
+        "mailboxIds": {folder("sent"): true}, "receivedAt": "2026-03-01T10:00:00Z", "from": owner,
+        "to": [ann, {"name": "Gus", "email": "gus@example.net"}], "subject": "Added",
+        "bodyValues": {"b": {"value": "made up"}}, "textBody": [{"partId": "b", "type": "text/plain"}]})]);
+    let added = same(&mut mcp, &server, "a new message");
+    assert_eq!(counts(&added, "Ann Example"), (2, 2, 1));
+    assert_eq!(counts(&added, "Gus"), (1, 0, 0));
+    assert_eq!(unchanged(&mut mcp), 1, "the change is taken in once");
+
+    let reply = account.find("Email", "subject", "Re: Offer for the roof");
+    let offer = account.find("Email", "subject", "Offer for the roof");
+    account.update("Email", &reply, into("trash"));
+    account.update("Email", &offer, into("junk"));
+    let moved = same(&mut mcp, &server, "moves into trash and junk");
+    assert_eq!(counts(&moved, "Ann Example"), (1, 1, 1));
+
+    account.update("Email", &reply, into("inbox"));
+    let junk = account.find("Email", "subject", "Junk");
+    account.update("Email", &junk, into("inbox"));
+    let back = same(&mut mcp, &server, "moves out again");
+    assert_eq!(counts(&back, "Ann Example"), (1, 3, 1));
+
+    account.destroy("Email", &account.find("Email", "subject", "Added"));
+    let gone = same(&mut mcp, &server, "a deletion");
+    assert_eq!(counts(&gone, "Gus"), (0, 0, 0));
+    assert_eq!(counts(&gone, "Ann Example"), (0, 3, 1));
+    // the sent offer comes back from junk
+    account.update("Email", &offer, into("sent"));
+
+    let card = account.first("ContactCard");
+    account.update(
+        "ContactCard",
+        &card,
+        json!({"name": {"full": "Ann Renamed"}}),
+    );
+    let renamed = same(&mut mcp, &server, "a changed card");
+    assert_eq!(counts(&renamed, "Ann Renamed"), (1, 3, 1));
+
+    let visit = account.find("CalendarEvent", "uid", "once@example.test");
+    account.update("CalendarEvent", &visit, json!({"status": "cancelled"}));
+    let cancelled = same(&mut mcp, &server, "a cancelled event");
+    assert_eq!(counts(&cancelled, "Ann Renamed"), (1, 3, 0));
+
+    account.destroy("ContactCard", &card);
+    let weekly = account.find("CalendarEvent", "uid", "weekly@example.test");
+    account.destroy("CalendarEvent", &weekly);
+    let less = same(&mut mcp, &server, "a deleted card and series");
+    assert_eq!(counts(&less, "Bo Berg"), (0, 0, 0));
+    assert_eq!(unchanged(&mut mcp), 1);
+
+    // a server that cannot say what changed: everything is read again
+    account.update("Email", &reply, into("trash"));
+    server.forget.store(true, Ordering::SeqCst);
+    let before = server.requests.load(Ordering::SeqCst);
+    let again = mcp.ask("people", json!({"sort": "name"}));
+    server.forget.store(false, Ordering::SeqCst);
+    let requests = server.requests.load(Ordering::SeqCst) - before;
+    assert!(requests > 8, "read again as a whole: {requests} requests");
+    assert_eq!(again, server.run(&["people", "--sort", "name"]));
 }

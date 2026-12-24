@@ -38,13 +38,6 @@ impl SourceConfig {
             SourceConfig::Inventory { name, .. } | SourceConfig::Jmap { name, .. } => name,
         }
     }
-
-    pub fn kind(&self) -> &'static str {
-        match self {
-            SourceConfig::Inventory { .. } => "inventory",
-            SourceConfig::Jmap { .. } => "jmap",
-        }
-    }
 }
 
 /// The file named, else `$CRMC_CONFIG`, `./crmc.toml`, `$XDG_CONFIG_HOME/crmc/crmc.toml`, `~/.config/crmc/crmc.toml`.

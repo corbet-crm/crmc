@@ -8,6 +8,7 @@ use crate::error::{Error, Result};
 use crml::{Input, Mailbox, Message, Pointer};
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 const SCHEMA_VERSION: i64 = 1;
@@ -36,15 +37,31 @@ fn open(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 
-/// Drafts were never sent; junk is no contact.
+/// What tells that the file changed: size, time and inode of it and of its write-ahead log.
+pub type Stamp = Vec<(u64, i64, i64, u64)>;
+
+pub fn stamp(path: &Path) -> Option<Stamp> {
+    let of = |p: &Path| {
+        std::fs::metadata(p)
+            .ok()
+            .map(|m| (m.len(), m.mtime(), m.mtime_nsec(), m.ino()))
+    };
+    let mut log = path.as_os_str().to_owned();
+    log.push("-wal");
+    let mut all = vec![of(path)?];
+    all.extend(of(Path::new(&log)));
+    Some(all)
+}
+
+/// Drafts were never sent; junk and trash are no contact.
 const MESSAGES: &str = "
 SELECT m.id, m.received, m.from_addr, m.list_id, m.list_unsub, m.precedence, m.auto_submitted,
        m.sent, m.message_id
 FROM messages m JOIN folders f ON f.id = m.folder
-WHERE COALESCE(f.role, '') NOT IN ('drafts', 'junk')
+WHERE COALESCE(f.role, '') NOT IN ('drafts', 'junk', 'trash')
   AND instr(m.flags, '\\Draft') = 0
   AND NOT EXISTS (SELECT 1 FROM labels l WHERE l.message = m.id
-                  AND lower(ltrim(l.label, '\\')) IN ('draft', 'drafts', 'junk', 'spam'))
+                  AND lower(ltrim(l.label, '\\')) IN ('draft', 'drafts', 'junk', 'spam', 'trash', 'bin'))
 ORDER BY m.id";
 
 const RECIPIENTS: &str =

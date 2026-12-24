@@ -3,9 +3,9 @@
 
 //! The questions and their answers as JSON with a versioned shape; the command line and MCP give the same.
 
-use crate::config::{Config, SourceConfig};
+use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::source;
+use crate::source::Source;
 use crml::{Book, Direction, Input, Kind, LeftOut, Person, Reason, Rules, time};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -43,7 +43,7 @@ pub struct PeopleQuery {
 }
 
 pub struct Crm {
-    pub config: Config,
+    sources: Vec<Source>,
     pub rules: Rules,
     pub now: i64,
 }
@@ -51,19 +51,24 @@ pub struct Crm {
 impl Crm {
     pub fn new(config: Config, now: i64) -> Result<Crm> {
         let rules = Rules::new(&config.rules).map_err(|e| Error(e.to_string()))?;
-        Ok(Crm { config, rules, now })
+        let sources = config.source.iter().map(Source::new).collect();
+        Ok(Crm {
+            sources,
+            rules,
+            now,
+        })
     }
 
-    /// Every source read anew. One that fails fails the answer: half the mail would give wrong dates.
-    fn book(&self) -> Result<Book> {
+    /// Every source as it is now. One that fails fails the answer: half the mail would give wrong dates.
+    fn book(&mut self) -> Result<Book> {
         let mut input = Input::default();
-        for s in &self.config.source {
-            input.extend(source::read(s, self.now)?.input);
+        for s in &mut self.sources {
+            input.extend(s.read(self.now)?.input);
         }
         Ok(Book::build(input, &self.rules, self.now))
     }
 
-    pub fn people(&self, q: &PeopleQuery) -> Result<Value> {
+    pub fn people(&mut self, q: &PeopleQuery) -> Result<Value> {
         let before =
             match &q.quiet {
                 Some(span) => Some(time::before(self.now, span).ok_or_else(|| {
@@ -142,7 +147,7 @@ impl Crm {
     }
 
     /// Everything about one person; `who` is an address, or a part of a name or address.
-    pub fn person(&self, who: &str, with_subjects: bool) -> Result<Value> {
+    pub fn person(&mut self, who: &str, with_subjects: bool) -> Result<Value> {
         let book = self.book()?;
         let org_names = org_names(&book);
         let needle = who.trim().to_lowercase();
@@ -222,7 +227,7 @@ impl Crm {
     /// Read at the sources, now.
     fn subjects<'a>(&'a self, p: &'a Person) -> Result<HashMap<(&'a str, &'a str), String>> {
         let mut all = HashMap::new();
-        for s in &self.config.source {
+        for s in &self.sources {
             let ids: Vec<&str> = p
                 .timeline
                 .iter()
@@ -232,7 +237,7 @@ impl Crm {
             if ids.is_empty() {
                 continue;
             }
-            let found = source::subjects(s, &ids)?;
+            let found = s.subjects(&ids)?;
             for id in ids {
                 if let Some(subject) = found.get(id) {
                     all.insert((s.name(), id), subject.clone());
@@ -242,7 +247,7 @@ impl Crm {
         Ok(all)
     }
 
-    pub fn orgs(&self) -> Result<Value> {
+    pub fn orgs(&mut self) -> Result<Value> {
         let book = self.book()?;
         let by_id: HashMap<&str, &Person> =
             book.persons.iter().map(|p| (p.id.as_str(), p)).collect();
@@ -266,7 +271,7 @@ impl Crm {
         Ok(json!({"version": VERSION, "answer": "orgs", "organisations": orgs}))
     }
 
-    pub fn duplicates(&self) -> Result<Value> {
+    pub fn duplicates(&mut self) -> Result<Value> {
         let suggestions: Vec<Value> = self
             .book()?
             .suggestions
@@ -277,11 +282,11 @@ impl Crm {
     }
 
     /// Tries every source and says what it can read. `ok` is false when one failed.
-    pub fn check(&self) -> Value {
+    pub fn check(&mut self) -> Value {
         let mut input = Input::default();
         let mut sources = Vec::new();
-        for s in &self.config.source {
-            sources.push(match source::read(s, self.now) {
+        for s in &mut self.sources {
+            sources.push(match s.read(self.now) {
                 Ok(read) => {
                     let entry = described(s, &read.input, &read.notes);
                     input.extend(read.input);
@@ -340,7 +345,7 @@ fn kept_out_counts(book: &Book) -> Value {
     .into()
 }
 
-fn described(s: &SourceConfig, input: &Input, notes: &[String]) -> Value {
+fn described(s: &Source, input: &Input, notes: &[String]) -> Value {
     json!({
         "name": s.name(),
         "kind": s.kind(),

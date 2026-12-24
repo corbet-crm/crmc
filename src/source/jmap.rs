@@ -5,22 +5,69 @@
 //! events and address book cards.
 
 use crate::error::{Error, Result, error};
-use cmll::{AccountId, Call, Client, Login, Secret, Value, capability, mail};
+use cmll::{AccountId, Call, Changes, Client, Login, Secret, Value, capability, mail};
 use crml::{Card, Event, Input, Mailbox, Message, Participant, Pointer, time};
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// How many objects are held as JSON at a time.
 const CHUNK: usize = 500;
 /// A server expands recurring events over a limited span only; 52 weeks is within it.
 const WINDOW: i64 = 364 * 86_400;
 
-pub struct Jmap<'a> {
-    pub name: &'a str,
-    pub url: &'a str,
-    pub user: &'a str,
-    pub password: &'a str,
-    pub accounts: &'a [String],
+/// Query pages may be larger than what one `get` holds; a server that allows less gives less.
+const PAGE: usize = 5000;
+
+/// A configured server and, once read, what it held. A later read asks only for what changed.
+pub struct Jmap {
+    name: String,
+    url: String,
+    user: String,
+    password: String,
+    accounts: Vec<String>,
+    live: Option<Live>,
+}
+
+struct Live {
+    client: Client,
+    accounts: Vec<Account>,
+    notes: Vec<String>,
+}
+
+struct Account {
+    id: AccountId,
+    mail: Option<Mail>,
+    calendar: Option<Calendar>,
+    book: Option<Cards>,
+}
+
+/// The folders whose messages are treated apart.
+#[derive(PartialEq, Eq)]
+struct Roles {
+    /// The state of the folders.
+    state: String,
+    sent: BTreeSet<String>,
+    /// Drafts were never sent; junk and trash are no contact.
+    left_out: BTreeSet<String>,
+}
+
+struct Mail {
+    state: String,
+    roles: Roles,
+    /// By id, only what counts.
+    messages: BTreeMap<String, Message>,
+}
+
+struct Calendar {
+    state: String,
+    /// Recurring events are expanded up to here.
+    until: i64,
+    events: Vec<Event>,
+}
+
+struct Cards {
+    state: String,
+    cards: BTreeMap<String, Card>,
 }
 
 fn failed(e: cmll::Error) -> Error {
@@ -42,61 +89,256 @@ fn secret(reference: &str) -> Result<Secret> {
     Ok(Secret::new(value))
 }
 
-impl Jmap<'_> {
+/// The state of an object type now; taken before reading, so that nothing that changes meanwhile is lost.
+fn state_of(client: &Client, account: &AccountId, object: &str) -> Result<String> {
+    Ok(client
+        .get(account, object, &[], &["id"])
+        .map_err(failed)?
+        .state)
+}
+
+fn all_ids(client: &Client, account: &AccountId, object: &str) -> Result<Vec<String>> {
+    client
+        .ids_paged(account, object, Value::Null, Value::Null, PAGE, &mut |_| {
+            Ok(())
+        })
+        .map_err(failed)
+}
+
+/// What happened to one object type since the state given.
+enum Since {
+    Nothing,
+    Changed(Changes),
+    /// The server cannot say: read it again.
+    Unknown,
+}
+
+trait Empty {
+    fn is_empty(&self) -> bool;
+}
+
+impl Empty for Changes {
+    fn is_empty(&self) -> bool {
+        self.created.is_empty() && self.updated.is_empty() && self.destroyed.is_empty()
+    }
+}
+
+/// One request asks every object type whether anything changed.
+fn changes(client: &Client, account: &AccountId, asked: &[(&str, &str)]) -> Result<Vec<Since>> {
+    let calls: Vec<Call> = asked
+        .iter()
+        .enumerate()
+        .map(|(i, (object, since))| {
+            let args = json!({"accountId": account.as_str(), "sinceState": since});
+            Call::new(format!("{object}/changes"), args, i.to_string())
+        })
+        .collect();
+    let using = [
+        capability::CORE,
+        capability::MAIL,
+        capability::CALENDARS,
+        capability::CONTACTS,
+    ];
+    let offered: Vec<&str> = using
+        .into_iter()
+        .filter(|u| client.capabilities().iter().any(|c| c == u))
+        .collect();
+    let answers = client.call(&offered, &calls).map_err(failed)?;
+    asked
+        .iter()
+        .enumerate()
+        .map(|(i, (object, since))| {
+            let id = i.to_string();
+            let Some(answer) = answers.iter().find(|a| a.id() == id) else {
+                return error("the server left a question for changes unanswered");
+            };
+            let Ok(answer) = answer.result() else {
+                return Ok(Since::Unknown);
+            };
+            let quiet = answer["newState"].as_str() == Some(since)
+                && answer["hasMoreChanges"] == false
+                && ["created", "updated", "destroyed"]
+                    .iter()
+                    .all(|k| answer[*k].as_array().is_some_and(Vec::is_empty));
+            if quiet {
+                return Ok(Since::Nothing);
+            }
+            match client.changes(account, object, since) {
+                Ok(changes) => Ok(Since::Changed(changes)),
+                Err(cmll::Error::Method(_)) => Ok(Since::Unknown),
+                Err(e) => Err(failed(e)),
+            }
+        })
+        .collect()
+}
+
+impl Jmap {
+    pub fn new(name: &str, url: &str, user: &str, password: &str, accounts: &[String]) -> Jmap {
+        Jmap {
+            name: name.to_owned(),
+            url: url.to_owned(),
+            user: user.to_owned(),
+            password: password.to_owned(),
+            accounts: accounts.to_vec(),
+            live: None,
+        }
+    }
+
     fn connect(&self) -> Result<Client> {
-        let login = Login::basic(self.url, self.user, secret(self.password)?);
+        let login = Login::basic(&self.url, &self.user, secret(&self.password)?);
         Ok(Client::connect(&login).map_err(failed)?.read_only())
     }
 
-    /// Every configured account with what it offers.
-    fn accounts(&self, client: &Client) -> Result<Vec<(AccountId, Vec<String>)>> {
-        self.accounts
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                let id = client
-                    .account(name)
-                    .map_err(|e| Error(format!("account {} of the list: {e}", i + 1)))?;
-                let offers = client
-                    .accounts()
-                    .iter()
-                    .find(|a| a.id == id)
-                    .map(|a| a.capabilities.clone())
-                    .unwrap_or_default();
-                Ok((id, offers))
-            })
-            .collect()
+    /// Everything of the configured accounts as it is now, and what could not be read.
+    pub fn read(&mut self, now: i64) -> Result<(Input, Vec<String>)> {
+        // after a failure nothing half updated is kept: the next read starts over
+        let live = match self.live.take() {
+            Some(mut live) => {
+                for account in &mut live.accounts {
+                    self.refresh(&live.client, account, now)?;
+                }
+                live
+            }
+            None => self.full(now)?,
+        };
+        let mut input = Input::default();
+        for account in &live.accounts {
+            if let Some(mail) = &account.mail {
+                input.messages.extend(mail.messages.values().cloned());
+            }
+            if let Some(calendar) = &account.calendar {
+                input.events.extend(calendar.events.iter().cloned());
+            }
+            if let Some(book) = &account.book {
+                input.cards.extend(book.cards.values().cloned());
+            }
+        }
+        let notes = live.notes.clone();
+        self.live = Some(live);
+        Ok((input, notes))
     }
 
-    /// Everything of the configured accounts, and what could not be read.
-    pub fn read(&self, now: i64) -> Result<(Input, Vec<String>)> {
+    fn full(&self, now: i64) -> Result<Live> {
         if self.accounts.is_empty() {
             return error("the source names no account");
         }
         let client = self.connect()?;
-        let mut input = Input::default();
+        let mut accounts = Vec::new();
         let mut notes = Vec::new();
-        for (i, (account, offers)) in self.accounts(&client)?.iter().enumerate() {
-            let offered = |c: &str| offers.iter().any(|o| o == c);
-            let mut absent =
-                |what: &str| notes.push(format!("account {}: no {what} to read", i + 1));
-            if offered(capability::MAIL) {
-                self.mail(&client, account, &mut input)?;
-            } else {
-                absent("mail");
+        for (i, name) in self.accounts.iter().enumerate() {
+            let id = client
+                .account(name)
+                .map_err(|e| Error(format!("account {} of the list: {e}", i + 1)))?;
+            let offers = client
+                .accounts()
+                .iter()
+                .find(|a| a.id == id)
+                .map(|a| a.capabilities.clone())
+                .unwrap_or_default();
+            let mut offered = |c: &str, what: &str| {
+                let there = offers.iter().any(|o| o == c);
+                if !there {
+                    notes.push(format!("account {}: no {what} to read", i + 1));
+                }
+                there
+            };
+            let mail = offered(capability::MAIL, "mail")
+                .then(|| self.mail(&client, &id))
+                .transpose()?;
+            let calendar = offered(capability::CALENDARS, "calendar")
+                .then(|| self.calendar(&client, &id, now))
+                .transpose()?;
+            let book = offered(capability::CONTACTS, "address book")
+                .then(|| self.book(&client, &id))
+                .transpose()?;
+            accounts.push(Account {
+                id,
+                mail,
+                calendar,
+                book,
+            });
+        }
+        Ok(Live {
+            client,
+            accounts,
+            notes,
+        })
+    }
+
+    fn refresh(&self, client: &Client, account: &mut Account, now: i64) -> Result<()> {
+        let id = account.id.clone();
+        let mut asked: Vec<(&str, &str)> = Vec::new();
+        if let Some(mail) = &account.mail {
+            asked.push(("Mailbox", &mail.roles.state));
+            asked.push(("Email", &mail.state));
+        }
+        if let Some(calendar) = &account.calendar {
+            asked.push(("CalendarEvent", &calendar.state));
+        }
+        if let Some(book) = &account.book {
+            asked.push(("ContactCard", &book.state));
+        }
+        if asked.is_empty() {
+            return Ok(());
+        }
+        let mut since = changes(client, &id, &asked)?.into_iter();
+        let mut next = || since.next().unwrap_or(Since::Unknown);
+        if let Some(mail) = &mut account.mail {
+            let (folders, emails) = (next(), next());
+            // counts change with every message; only other roles change what a message means
+            let mut again = false;
+            if !matches!(folders, Since::Nothing) {
+                let roles = roles(client, &id)?;
+                again = roles.sent != mail.roles.sent || roles.left_out != mail.roles.left_out;
+                mail.roles = roles;
             }
-            if offered(capability::CALENDARS) {
-                self.events(&client, account, now, &mut input)?;
-            } else {
-                absent("calendar");
-            }
-            if offered(capability::CONTACTS) {
-                self.cards(&client, account, &mut input)?;
-            } else {
-                absent("address book");
+            match emails {
+                Since::Nothing if !again => {}
+                Since::Changed(changes) if !again => {
+                    for gone in &changes.destroyed {
+                        mail.messages.remove(gone);
+                    }
+                    let mut touched = changes.created;
+                    touched.extend(changes.updated);
+                    // moved or marked: it may count now and not before, or the other way round
+                    for one in &touched {
+                        mail.messages.remove(one);
+                    }
+                    self.messages(client, &id, &touched, &mail.roles, &mut mail.messages)?;
+                    mail.state = changes.new_state;
+                }
+                _ => *mail = self.mail(client, &id)?,
             }
         }
-        Ok((input, notes))
+        if let Some(calendar) = &mut account.calendar {
+            match next() {
+                Since::Nothing if now < calendar.until => {}
+                Since::Changed(changes) if now < calendar.until && changes.is_empty() => {
+                    calendar.state = changes.new_state;
+                }
+                // one change can alter many occurrences: the calendar is read again as a whole
+                _ => *calendar = self.calendar(client, &id, now)?,
+            }
+        }
+        if let Some(book) = &mut account.book {
+            match next() {
+                Since::Nothing => {}
+                Since::Changed(changes) => {
+                    for gone in &changes.destroyed {
+                        book.cards.remove(gone);
+                    }
+                    let mut touched = changes.created;
+                    touched.extend(changes.updated);
+                    for one in &touched {
+                        book.cards.remove(one);
+                    }
+                    self.cards(client, &id, &touched, &mut book.cards)?;
+                    book.state = changes.new_state;
+                }
+                Since::Unknown => *book = self.book(client, &id)?,
+            }
+        }
+        Ok(())
     }
 
     fn pointer(
@@ -107,27 +349,36 @@ impl Jmap<'_> {
         message_id: Option<&str>,
     ) -> Pointer {
         Pointer {
-            source: self.name.to_owned(),
+            source: self.name.clone(),
             id: format!("{kind}/{}/{id}", account.as_str()),
             message_id: message_id.map(str::to_owned),
         }
     }
 
-    fn mail(&self, client: &Client, account: &AccountId, input: &mut Input) -> Result<()> {
-        let folders = mail::folders(client, account).map_err(failed)?;
-        let role = |role: &str| -> HashSet<&str> {
-            folders
-                .list
-                .iter()
-                .filter(|f| f.role.as_deref() == Some(role))
-                .map(|f| f.id.as_str())
-                .collect()
-        };
-        let (sent, drafts, junk) = (role("sent"), role("drafts"), role("junk"));
-        let ids = client
-            .ids(account, "Email", Value::Null, Value::Null)
-            .map_err(failed)?;
-        const PROPERTIES: [&str; 12] = [
+    fn mail(&self, client: &Client, account: &AccountId) -> Result<Mail> {
+        let state = state_of(client, account, "Email")?;
+        let roles = roles(client, account)?;
+        let ids = all_ids(client, account, "Email")?;
+        let mut messages = BTreeMap::new();
+        self.messages(client, account, &ids, &roles, &mut messages)?;
+        Ok(Mail {
+            state,
+            roles,
+            messages,
+        })
+    }
+
+    /// Reads the named messages and keeps those that count.
+    fn messages(
+        &self,
+        client: &Client,
+        account: &AccountId,
+        ids: &[String],
+        roles: &Roles,
+        into: &mut BTreeMap<String, Message>,
+    ) -> Result<()> {
+        const AUTO: &str = "header:Auto-Submitted:asText";
+        const PROPERTIES: [&str; 13] = [
             "id",
             "mailboxIds",
             "keywords",
@@ -140,22 +391,19 @@ impl Jmap<'_> {
             "header:List-Id:asRaw",
             "header:List-Unsubscribe:asRaw",
             "header:Precedence:asText",
+            AUTO,
         ];
-        const AUTO: &str = "header:Auto-Submitted:asText";
-        let mut properties = PROPERTIES.to_vec();
-        properties.push(AUTO);
         for chunk in ids.chunks(CHUNK) {
             let got = client
-                .get(account, "Email", chunk, &properties)
+                .get(account, "Email", chunk, &PROPERTIES)
                 .map_err(failed)?;
             for email in &got.list {
-                let within = |set: &HashSet<&str>| {
+                let within = |set: &BTreeSet<String>| {
                     email["mailboxIds"]
                         .as_object()
-                        .is_some_and(|m| m.keys().any(|k| set.contains(k.as_str())))
+                        .is_some_and(|m| m.keys().any(|k| set.contains(k)))
                 };
-                // drafts were never sent; junk is no contact
-                if email["keywords"]["$draft"] == true || within(&drafts) || within(&junk) {
+                if email["keywords"]["$draft"] == true || within(&roles.left_out) {
                     continue;
                 }
                 let Some(id) = email["id"].as_str() else {
@@ -175,29 +423,24 @@ impl Jmap<'_> {
                 let mut recipients = boxes("to");
                 recipients.extend(boxes("cc"));
                 recipients.extend(boxes("bcc"));
-                input.messages.push(Message {
+                let message = Message {
                     pointer: self.pointer("email", account, id, email["messageId"][0].as_str()),
                     date: email["receivedAt"].as_str().and_then(time::parse),
                     from: boxes("from"),
                     recipients,
-                    sent: within(&sent),
+                    sent: within(&roles.sent),
                     list_id: text("header:List-Id:asRaw"),
                     list_unsubscribe: !email["header:List-Unsubscribe:asRaw"].is_null(),
                     precedence: text("header:Precedence:asText"),
                     auto_submitted: text(AUTO),
-                });
+                };
+                into.insert(id.to_owned(), message);
             }
         }
         Ok(())
     }
 
-    fn events(
-        &self,
-        client: &Client,
-        account: &AccountId,
-        now: i64,
-        input: &mut Input,
-    ) -> Result<()> {
+    fn calendar(&self, client: &Client, account: &AccountId, now: i64) -> Result<Calendar> {
         const PROPERTIES: [&str; 6] = [
             "id",
             "uid",
@@ -208,9 +451,9 @@ impl Jmap<'_> {
         ];
         // asked apart: the server refuses the overrides together with `utcStart`
         const RULES: [&str; 3] = ["id", "recurrenceRule", "recurrenceOverrides"];
-        let ids = client
-            .ids(account, "CalendarEvent", Value::Null, Value::Null)
-            .map_err(failed)?;
+        let state = state_of(client, account, "CalendarEvent")?;
+        let ids = all_ids(client, account, "CalendarEvent")?;
+        let mut events = Vec::new();
         let mut recurring: HashMap<String, i64> = HashMap::new();
         for chunk in ids.chunks(CHUNK) {
             let got = client
@@ -234,39 +477,43 @@ impl Jmap<'_> {
                     (true, Some(start), Some(id)) => {
                         recurring.insert(id.to_owned(), start);
                     }
-                    _ => input.events.push(self.event(account, event)?),
+                    _ => events.push(self.event(account, event)?),
                 }
             }
         }
         // every past occurrence of the recurring ones, window by window
-        let Some(mut from) = recurring.values().map(|start| (*start).max(0)).min() else {
-            return Ok(());
-        };
-        let mut instances: BTreeMap<String, ()> = BTreeMap::new();
-        while from <= now {
-            let until = from + WINDOW;
-            for id in self.expanded(client, account, from, until)? {
-                instances.insert(id, ());
+        let mut until = i64::MAX;
+        if let Some(mut from) = recurring.values().map(|start| (*start).max(0)).min() {
+            let mut instances: BTreeSet<String> = BTreeSet::new();
+            while from <= now {
+                until = from + WINDOW;
+                instances.extend(self.expanded(client, account, from, until)?);
+                from = until;
             }
-            from = until;
-        }
-        let instances: Vec<String> = instances.into_keys().collect();
-        let mut properties = PROPERTIES.to_vec();
-        properties.push("baseEventId");
-        for chunk in instances.chunks(CHUNK) {
-            let got = client
-                .get(account, "CalendarEvent", chunk, &properties)
-                .map_err(failed)?;
-            for event in &got.list {
-                if event["baseEventId"]
-                    .as_str()
-                    .is_some_and(|b| recurring.contains_key(b))
-                {
-                    input.events.push(self.event(account, event)?);
+            // a series that only starts later is looked at again from its start
+            until = if until == i64::MAX { from } else { until };
+            let instances: Vec<String> = instances.into_iter().collect();
+            let mut properties = PROPERTIES.to_vec();
+            properties.push("baseEventId");
+            for chunk in instances.chunks(CHUNK) {
+                let got = client
+                    .get(account, "CalendarEvent", chunk, &properties)
+                    .map_err(failed)?;
+                for event in &got.list {
+                    if event["baseEventId"]
+                        .as_str()
+                        .is_some_and(|b| recurring.contains_key(b))
+                    {
+                        events.push(self.event(account, event)?);
+                    }
                 }
             }
         }
-        Ok(())
+        Ok(Calendar {
+            state,
+            until,
+            events,
+        })
     }
 
     fn expanded(
@@ -364,10 +611,21 @@ impl Jmap<'_> {
         })
     }
 
-    fn cards(&self, client: &Client, account: &AccountId, input: &mut Input) -> Result<()> {
-        let ids = client
-            .ids(account, "ContactCard", Value::Null, Value::Null)
-            .map_err(failed)?;
+    fn book(&self, client: &Client, account: &AccountId) -> Result<Cards> {
+        let state = state_of(client, account, "ContactCard")?;
+        let ids = all_ids(client, account, "ContactCard")?;
+        let mut cards = BTreeMap::new();
+        self.cards(client, account, &ids, &mut cards)?;
+        Ok(Cards { state, cards })
+    }
+
+    fn cards(
+        &self,
+        client: &Client,
+        account: &AccountId,
+        ids: &[String],
+        into: &mut BTreeMap<String, Card>,
+    ) -> Result<()> {
         for chunk in ids.chunks(CHUNK) {
             let got = client
                 .get(account, "ContactCard", chunk, &[])
@@ -385,7 +643,7 @@ impl Jmap<'_> {
                         .map(str::to_owned)
                         .collect()
                 };
-                input.cards.push(Card {
+                let card = Card {
                     pointer: self.pointer("card", account, id, card["uid"].as_str()),
                     individual: card["kind"].as_str().is_none_or(|k| k == "individual"),
                     name: card_name(&card["name"]),
@@ -393,7 +651,8 @@ impl Jmap<'_> {
                     phones: each("phones", "number"),
                     organisation: each("organizations", "name").into_iter().next(),
                     title: each("titles", "name").into_iter().next(),
-                });
+                };
+                into.insert(id.to_owned(), card);
             }
         }
         Ok(())
@@ -401,7 +660,14 @@ impl Jmap<'_> {
 
     /// Subjects and event titles by the id in the pointers.
     pub fn subjects(&self, ids: &[&str]) -> Result<HashMap<String, String>> {
-        let client = self.connect()?;
+        let fresh;
+        let client = match &self.live {
+            Some(live) => &live.client,
+            None => {
+                fresh = self.connect()?;
+                &fresh
+            }
+        };
         let mut wanted: BTreeMap<(&str, &str), Vec<String>> = BTreeMap::new();
         for pointer in ids {
             let mut parts = pointer.splitn(3, '/');
@@ -446,4 +712,21 @@ fn card_name(name: &Value) -> Option<String> {
         .filter_map(|c| c["value"].as_str())
         .collect();
     (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+fn roles(client: &Client, account: &AccountId) -> Result<Roles> {
+    let folders = mail::folders(client, account).map_err(failed)?;
+    let of = |roles: &[&str]| -> BTreeSet<String> {
+        folders
+            .list
+            .iter()
+            .filter(|f| f.role.as_deref().is_some_and(|r| roles.contains(&r)))
+            .map(|f| f.id.clone())
+            .collect()
+    };
+    Ok(Roles {
+        sent: of(&["sent"]),
+        left_out: of(&["drafts", "junk", "trash"]),
+        state: folders.state,
+    })
 }
