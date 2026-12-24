@@ -132,7 +132,7 @@ dependencies = [
 [[package]]
 name = "crml"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-crm/crml.git?rev=dba160bee73fa71bfd206a6580f8554acca246d8#dba160bee73fa71bfd206a6580f8554acca246d8"
+source = "git+https://git.corbet.ch/corbet-crm/crml.git?rev=6723a0ce9feb64f4e14b948474a214581ae03d00#6723a0ce9feb64f4e14b948474a214581ae03d00"
 dependencies = [
  "base64",
  "encoding_rs",
