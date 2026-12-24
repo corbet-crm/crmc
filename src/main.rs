@@ -3,6 +3,8 @@
 
 //! `crmc`: who the owner's people are and when there was last contact. It only reads.
 
+#![forbid(unsafe_code)]
+
 mod answer;
 mod config;
 mod error;
