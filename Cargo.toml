@@ -9,8 +9,8 @@ readme = "README.md"
 
 [dependencies]
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
-cmll = { git = "https://git.corbet.ch/corbet-mail/cmll.git", rev = "abf5c8e37e304a67f6fe71401836d0d88a6ac997" }
-crml = { path = "../par-crml" }
+cmll = { git = "https://git.corbet.ch/corbet-mail/cmll.git", rev = "d187c1c0ddfac8af954892c74bebb92e9a7ad141" }
+crml = { git = "https://git.corbet.ch/corbet-crm/crml.git", rev = "dba160bee73fa71bfd206a6580f8554acca246d8" }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
