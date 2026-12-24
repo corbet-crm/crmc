@@ -8,6 +8,7 @@ use crate::error::{Error, Result};
 use crml::{Input, Mailbox, Message, Pointer};
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 use std::collections::HashMap;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -21,9 +22,25 @@ fn open(path: &Path) -> Result<Connection> {
     if !path.is_file() {
         return Err(Error("there is no inventory at the configured path".into()));
     }
+    // `immutable` leaves nothing beside the file and works in a folder that cannot be written to; it also
+    // ignores a log, so a file with one is not read at all
+    let pending = ["-wal", "-journal"].iter().any(|end| {
+        let mut log = path.as_os_str().to_owned();
+        log.push(end);
+        std::fs::metadata(log).is_ok_and(|m| m.len() > 0)
+    });
+    if pending {
+        return Err(Error(
+            "the inventory has changes that are not yet written into it: wait until the survey ends, or, if \
+             it was interrupted, run it again"
+                .into(),
+        ));
+    }
     let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        uri(path),
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI,
     )
     .map_err(sql)?;
     let version: i64 = db
@@ -35,6 +52,24 @@ fn open(path: &Path) -> Result<Connection> {
         )));
     }
     Ok(db)
+}
+
+/// The path as an SQLite URI, every byte that could mean something there escaped.
+fn uri(path: &Path) -> String {
+    let mut uri = String::from(if path.is_absolute() {
+        "file://"
+    } else {
+        "file:"
+    });
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            uri.push(char::from(b));
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    uri.push_str("?immutable=1");
+    uri
 }
 
 /// What tells that the file changed: size, time and inode of it and of its write-ahead log.

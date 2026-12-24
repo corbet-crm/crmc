@@ -26,7 +26,7 @@ use std::process::ExitCode;
     about = "Your people and when you last had contact, from mail, calendar and address book. Reads only."
 )]
 struct Cli {
-    /// The configuration file (else $CRMC_CONFIG, ./crmc.toml, ~/.config/crmc/crmc.toml).
+    /// The configuration file (else $CRMC_CONFIG, else ~/.config/crmc/crmc.toml).
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     /// Answer as JSON.
@@ -99,8 +99,20 @@ fn run(cli: Cli) -> Result<ExitCode> {
     } else {
         text::render(&answer)
     };
-    // a reader that stops early (head) is not an error
-    let _ = std::io::stdout().write_all(out.as_bytes());
+    let mut stdout = std::io::stdout();
+    match stdout
+        .write_all(out.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        // a reader that stops early (head) is not an error
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+            return Err(Error(format!(
+                "the answer could not be written: {}",
+                e.kind()
+            )));
+        }
+        _ => {}
+    }
     Ok(match answer["answer"].as_str() {
         Some("candidates") => ExitCode::from(2),
         Some("check") if answer["ok"] != true => ExitCode::FAILURE,

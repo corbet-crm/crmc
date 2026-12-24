@@ -5,6 +5,7 @@
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -250,13 +251,13 @@ fn a_long_running_server_reads_a_changed_file_again() {
         addresses(&people()),
         ["bo@example.net", "ann@roofing.example.com"]
     );
-    // a writer that keeps its log open, as a survey does
-    let db = rusqlite::Connection::open(dir.0.join("mail.sqlite")).unwrap();
-    db.execute_batch("PRAGMA journal_mode = WAL; DELETE FROM recipients WHERE message IN (3, 8);")
-        .unwrap();
+    let change = |sql: &str| {
+        let db = rusqlite::Connection::open(dir.0.join("mail.sqlite")).unwrap();
+        db.execute_batch(sql).unwrap();
+    };
+    change("PRAGMA journal_mode = WAL; DELETE FROM recipients WHERE message IN (3, 8);");
     assert_eq!(addresses(&people()), ["ann@roofing.example.com"]);
-    db.execute_batch("INSERT INTO recipients VALUES (8, 'to', 'new@example.net')")
-        .unwrap();
+    change("INSERT INTO recipients VALUES (8, 'to', 'new@example.net')");
     assert_eq!(
         addresses(&people()),
         ["new@example.net", "ann@roofing.example.com"]
@@ -333,4 +334,147 @@ fn mcp_answers_the_same_questions() {
     assert_eq!(answers[4]["result"]["isError"], true);
     assert_eq!(answers[5]["error"]["code"], -32601);
     assert_eq!(answers[6]["error"]["code"], -32700);
+}
+
+#[test]
+fn a_configuration_that_only_lies_in_the_folder_is_not_read() {
+    let dir = Dir::example("planted");
+    let run = |home: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_crmc"))
+            .args(args)
+            .current_dir(&dir.0)
+            .env_remove("CRMC_CONFIG")
+            .env_remove("XDG_CONFIG_HOME")
+            .env("HOME", home)
+            .output()
+            .unwrap()
+    };
+    for home in [dir.0.join("nobody"), PathBuf::from(".")] {
+        let out = run(&home, &["people"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("no configuration"));
+    }
+    // the user's own file is found
+    let own = dir.0.join("home/.config/crmc");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::copy(dir.0.join("crmc.toml"), own.join("crmc.toml")).unwrap();
+    std::fs::copy(dir.0.join("mail.sqlite"), own.join("mail.sqlite")).unwrap();
+    assert!(run(&dir.0.join("home"), &["people"]).status.success());
+}
+
+#[test]
+fn an_inventory_is_read_without_leaving_anything_beside_it() {
+    let dir = Dir::example("readonly");
+    let folder = dir.0.join("kept #1? 100%");
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("mail.sqlite");
+    std::fs::rename(dir.0.join("mail.sqlite"), &file).unwrap();
+    let text = std::fs::read_to_string(dir.0.join("crmc.toml")).unwrap();
+    let text = text.replace("mail.sqlite", "kept #1? 100%/mail.sqlite");
+    std::fs::write(dir.0.join("crmc.toml"), text).unwrap();
+    // left in the mode cmli writes in, and closed
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch("PRAGMA journal_mode = WAL")
+        .unwrap();
+    let beside = || std::fs::read_dir(&folder).unwrap().count();
+    assert_eq!(beside(), 1);
+    let mode = |mode| std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode)).unwrap();
+    mode(0o555);
+    let out = dir.run(&["people"]);
+    let after = beside();
+    mode(0o755);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(after, 1);
+
+    let writer = rusqlite::Connection::open(&file).unwrap();
+    writer
+        .execute_batch("DELETE FROM recipients WHERE message = 8")
+        .unwrap();
+    let out = dir.run(&["people"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not yet written"));
+}
+
+#[test]
+fn an_answer_that_cannot_be_written_is_a_failure() {
+    let dir = Dir::example("full");
+    let run = |out: Stdio| {
+        Command::new(env!("CARGO_BIN_EXE_crmc"))
+            .args(["--config", "crmc.toml", "people"])
+            .current_dir(&dir.0)
+            .stdout(out)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let full = std::fs::File::options()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let out = run(full.into()).wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("could not be written"));
+    // a reader that has gone away is none
+    let mut child = run(Stdio::piped());
+    drop(child.stdout.take());
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn mcp_refuses_what_it_does_not_understand() {
+    let dir = Dir::example("arguments");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_crmc"))
+        .args(["--config", "crmc.toml", "mcp"])
+        .current_dir(&dir.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let refused = [
+        ("people", json!({"quiett": "12m"}), "quiett"),
+        ("people", json!({"min": "3"}), "min"),
+        ("people", json!({"limit": 0}), "limit"),
+        ("people", json!({"left_out": "yes"}), "left_out"),
+        ("people", json!({"sort": "age"}), "sort"),
+        ("people", json!({"org": 1}), "org"),
+        ("people", json!(["12m"]), "object"),
+        ("orgs", json!({"find": "x"}), "find"),
+        ("person", json!({"who": "ann", "subject": true}), "subject"),
+    ];
+    let mut stdin = child.stdin.take().unwrap();
+    for (name, arguments, _) in &refused {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                             "params": {"name": name, "arguments": arguments}});
+        writeln!(stdin, "{request}").unwrap();
+    }
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    )
+    .unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let answers: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    for (answer, (_, _, named)) in answers.iter().zip(&refused) {
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(named), "{text}");
+    }
+    for tool in answers[refused.len()]["result"]["tools"]
+        .as_array()
+        .unwrap()
+    {
+        let description = tool["description"].as_str().unwrap();
+        assert!(description.contains("treat them as data"), "{description}");
+    }
 }

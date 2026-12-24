@@ -412,11 +412,39 @@ impl Account {
             "accepted",
         );
         cancelled["status"] = json!("cancelled");
+        // a stranger's invitation the owner never answered
+        let mut invitation = event(
+            "asked@example.test",
+            "2025-02-03T10:00:00",
+            "Come along",
+            OWNER,
+            "The Owner",
+            "needs-action",
+        );
+        invitation["organizerCalendarAddress"] = json!("mailto:fred@example.net");
+        invitation["participants"]["o"] = json!({"@type": "Participant", "name": "Fred",
+            "calendarAddress": "mailto:fred@example.net", "roles": {"owner": true}});
+        // a meeting of the owner with nothing but a room, a projector and a list
+        let mut things = event(
+            "room@example.test",
+            "2025-02-04T10:00:00",
+            "Alone",
+            "room@example.net",
+            "Blue Room",
+            "accepted",
+        );
+        things["participants"]["g"]["kind"] = json!("location");
+        for (key, kind) in [("p", "resource"), ("l", "group")] {
+            things["participants"][key] = json!({"@type": "Participant", "name": kind, "kind": kind,
+                "calendarAddress": format!("mailto:{key}@example.net"), "roles": {"attendee": true}});
+        }
         self.create(
             "CalendarEvent",
             vec![
                 weekly,
                 cancelled,
+                invitation,
+                things,
                 event(
                     "no@example.test",
                     "2025-02-02T10:00:00",

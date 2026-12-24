@@ -40,7 +40,9 @@ impl SourceConfig {
     }
 }
 
-/// The file named, else `$CRMC_CONFIG`, `./crmc.toml`, `$XDG_CONFIG_HOME/crmc/crmc.toml`, `~/.config/crmc/crmc.toml`.
+/// The file named, else `$CRMC_CONFIG`, else the user's own: `$XDG_CONFIG_HOME/crmc/crmc.toml`, or
+/// `~/.config/crmc/crmc.toml`. Never one that merely lies in the current folder: it could name a server of its
+/// own and have the password sent there.
 pub fn locate(named: Option<PathBuf>) -> Result<PathBuf> {
     let env = |name: &str| {
         std::env::var_os(name)
@@ -50,15 +52,13 @@ pub fn locate(named: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(path) = named.or_else(|| env("CRMC_CONFIG")) {
         return Ok(path);
     }
-    let home = env("XDG_CONFIG_HOME").or_else(|| env("HOME").map(|h| h.join(".config")));
-    [
-        Some(PathBuf::from("crmc.toml")),
-        home.map(|h| h.join("crmc/crmc.toml")),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|p| p.is_file())
-    .ok_or_else(|| Error("no configuration: name one with --config (see the README)".into()))
+    // a relative value would lead back into the current folder
+    let absolute = |name: &str| env(name).filter(|p| p.is_absolute());
+    absolute("XDG_CONFIG_HOME")
+        .or_else(|| absolute("HOME").map(|h| h.join(".config")))
+        .map(|h| h.join("crmc/crmc.toml"))
+        .filter(|p| p.is_file())
+        .ok_or_else(|| Error("no configuration: name one with --config (see the README)".into()))
 }
 
 /// A path as written in the file: `~/` is the home directory, a relative path starts at the file's folder.

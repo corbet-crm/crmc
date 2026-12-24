@@ -36,7 +36,7 @@ Everywhere: `--json` for a versioned shape (`"version": 1`), `--config FILE`, `-
 
 ## Configuration
 
-`crmc.toml`: `[rules]` and one `[[source]]` or more; `examples/crmc.toml` shows every key. It is found by `--config`, `$CRMC_CONFIG`, `./crmc.toml`, `$XDG_CONFIG_HOME/crmc/crmc.toml` or `~/.config/crmc/crmc.toml`.
+`crmc.toml`: `[rules]` and one `[[source]]` or more; `examples/crmc.toml` shows every key. It is found by `--config`, `$CRMC_CONFIG`, else `$XDG_CONFIG_HOME/crmc/crmc.toml` or `~/.config/crmc/crmc.toml`. A `crmc.toml` in the current folder is not read unless named: it could send your password to a server of its own.
 
 | Source kind | Reads |
 |---|---|
@@ -57,8 +57,9 @@ A command reads every source anew. `crmc mcp` keeps what it has read in memory w
 | Own addresses | declared under `own`, with every plus form |
 | Not a person | role names (info, support, noreply, ...; English, German, French, Italian), marketplace and ticket relays, declared patterns |
 | Mailing lists | an address whose "@" replaced by "." is a List-Id seen anywhere is a list |
-| Way out | `people = [...]` makes an address a person whatever the lists say; so does the address book card of one human being against the built-in lists |
+| Way out | `people = [...]` makes an address a person whatever the lists say; so does the address book card of one human being against a `List-Id` and the built-in lists |
 | Drafts, junk, trash | are no contact; a message moved there stops counting, one moved out counts again |
+| Invitations | a meeting counts when the owner organises it, has accepted it or may attend, or when the event keeps no answer of the owner; rooms, resources and groups are no people |
 | Bulk mail | never counts; what you wrote counts even when a copy came back through a list |
 | Mass mail | more than 20 people creates nobody |
 | Organisation | the registrable domain, never of a private provider |

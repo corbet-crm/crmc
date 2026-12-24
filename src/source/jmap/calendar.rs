@@ -150,29 +150,52 @@ impl Jmap {
             let at = v.get(..7).filter(|p| p.eq_ignore_ascii_case("mailto:"));
             at.map(|_| v[7..].to_owned())
         };
+        let organizer = mail(&event["organizerCalendarAddress"]);
         let mut participants: Vec<Participant> = event["participants"]
             .as_object()
             .into_iter()
             .flatten()
+            // rooms, things and groups are no people
+            .filter(|(_, p)| {
+                !["location", "resource", "group"]
+                    .iter()
+                    .any(|kind| p["kind"] == *kind)
+            })
             .filter_map(|(_, p)| {
                 let address = mail(&p["calendarAddress"])
                     .or_else(|| mail(&p["sendTo"]["imip"]))
                     .or_else(|| p["email"].as_str().map(str::to_owned))?;
+                let address_of = address.clone();
                 Some(Participant {
                     mailbox: Mailbox {
                         name: p["name"].as_str().map(str::to_owned),
                         address,
                     },
                     declined: p["participationStatus"] == "declined",
+                    // the organiser has no invitation to answer
+                    unanswered: p["roles"]["owner"] != true
+                        && !organizer
+                            .as_deref()
+                            .is_some_and(|o| o.eq_ignore_ascii_case(&address_of))
+                        && p["participationStatus"]
+                            .as_str()
+                            .is_some_and(|s| s != "accepted" && s != "tentative"),
                 })
             })
             .collect();
-        let organizer = mail(&event["organizerCalendarAddress"]);
+        // not when the organiser is a room or a group among the participants
+        let named_apart = |address: &str| {
+            event["participants"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .any(|(_, p)| {
+                    mail(&p["calendarAddress"]).is_some_and(|a| a.eq_ignore_ascii_case(address))
+                })
+        };
         if let Some(address) = organizer
+            && !named_apart(&address)
             && !participants.is_empty()
-            && !participants
-                .iter()
-                .any(|p| p.mailbox.address.eq_ignore_ascii_case(&address))
         {
             participants.push(Participant {
                 mailbox: Mailbox {
@@ -180,6 +203,7 @@ impl Jmap {
                     address,
                 },
                 declined: false,
+                unanswered: false,
             });
         }
         Ok(Event {
