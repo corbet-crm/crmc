@@ -151,6 +151,8 @@ impl Server {
             cmd.arg(format!("--config={}", config.display()))
                 .env("STALWART_RECOVERY_ADMIN", format!("admin:{ADMIN_PASSWORD}"))
                 .env("HOME", &dir)
+                .env("XDG_CACHE_HOME", dir.join("cache"))
+                .env("XDG_CONFIG_HOME", dir.join("config"))
                 .stdin(Stdio::null())
                 .stdout(out.try_clone().unwrap())
                 .stderr(out);
@@ -189,6 +191,8 @@ impl Server {
             .env("STALWART_USER", "admin")
             .env("STALWART_PASSWORD", ADMIN_PASSWORD)
             .env("HOME", &dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("XDG_CONFIG_HOME", dir.join("config"))
             .output()
             .unwrap();
         first.kill().unwrap();
