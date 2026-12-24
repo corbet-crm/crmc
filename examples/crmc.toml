@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
+# SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
+
+[rules]
+own = ["me@example.org"]          # every plus form of it too
+# same = [["ann@roofing.example.com", "ann@example.net"]]
+# roles = ["frontdesk"]           # further role names (in front of the @)
+# relays = ["*@relay.example.com"]
+# not_people = ["*@robots.example.com"]
+# private_providers = ["mail.example.com"]
+# mass = 20
+
+[[source]]
+name = "old-mail"
+kind = "inventory"                # a file written by `cmli survey`
+path = "mail.sqlite"              # relative to this file
+
+# [[source]]
+# name = "server"
+# kind = "jmap"
+# url = "https://mail.example.org"
+# user = "me@example.org"
+# password = "file:~/.config/crmc/password"   # or env:NAME
+# accounts = ["me@example.org"]
