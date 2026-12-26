@@ -13,7 +13,7 @@ scheduler = "forgejo"
 runs_on = "linux"
 checks = ["test"]
 workflow = "ci"
-command = ["bash", ".ci/run-job.sh"]
+command = ["ccid:run-declared-checks"]
 
 # A release is one static Linux binary (x86_64, musl) plus SHA256SUMS, built only when a release is dispatched.
 [checks.release-build]
