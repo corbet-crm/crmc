@@ -6,6 +6,8 @@
 
 mod calendar;
 
+pub use calendar::Unplaced;
+
 use crate::error::{Error, Result, error};
 use cmll::{AccountId, Call, Changes, Client, Login, Secret, Value, capability, mail};
 use crml::{Card, Event, Input, Mailbox, Message, Pointer, time};
@@ -25,6 +27,8 @@ pub struct Jmap {
     user: String,
     password: String,
     accounts: Vec<String>,
+    /// The zone of times that have none.
+    zone: Option<String>,
     live: Option<Live>,
 }
 
@@ -63,6 +67,9 @@ struct Calendar {
     /// Recurring events are expanded up to here.
     until: i64,
     events: Vec<Event>,
+    unplaced: Vec<Unplaced>,
+    /// Starts of the meetings without a zone, when none is configured.
+    as_utc: Vec<i64>,
 }
 
 struct Cards {
@@ -75,7 +82,7 @@ fn failed(e: cmll::Error) -> Error {
 }
 
 /// `env:NAME` or `file:PATH`.
-fn secret(reference: &str) -> Result<Secret> {
+pub fn secret(reference: &str) -> Result<Secret> {
     let value = match reference.split_once(':') {
         Some(("env", name)) => std::env::var(name).ok(),
         Some(("file", path)) => std::fs::read_to_string(path).ok(),
@@ -173,13 +180,21 @@ fn changes(client: &Client, account: &AccountId, asked: &[(&str, &str)]) -> Resu
 }
 
 impl Jmap {
-    pub fn new(name: &str, url: &str, user: &str, password: &str, accounts: &[String]) -> Jmap {
+    pub fn new(
+        name: &str,
+        url: &str,
+        user: &str,
+        password: &str,
+        accounts: &[String],
+        zone: Option<&str>,
+    ) -> Jmap {
         Jmap {
             name: name.to_owned(),
             url: url.to_owned(),
             user: user.to_owned(),
             password: password.to_owned(),
             accounts: accounts.to_vec(),
+            zone: zone.map(str::to_owned),
             live: None,
         }
     }
@@ -187,6 +202,24 @@ impl Jmap {
     fn connect(&self) -> Result<Client> {
         let login = Login::basic(&self.url, &self.user, secret(&self.password)?);
         Ok(Client::connect(&login).map_err(failed)?.read_only())
+    }
+
+    /// The events of the last read that could not be given a time.
+    pub fn unplaced(&self) -> impl Iterator<Item = &Unplaced> {
+        let accounts = self.live.iter().flat_map(|l| &l.accounts);
+        accounts
+            .filter_map(|a| a.calendar.as_ref())
+            .flat_map(|c| &c.unplaced)
+    }
+
+    /// The meetings up to `now` of the last read whose time had no zone and was read as UTC.
+    pub fn read_as_utc(&self, now: i64) -> usize {
+        let accounts = self.live.iter().flat_map(|l| &l.accounts);
+        accounts
+            .filter_map(|a| a.calendar.as_ref())
+            .flat_map(|c| &c.as_utc)
+            .filter(|&&start| start <= now)
+            .count()
     }
 
     /// Everything of the configured accounts as it is now, and what could not be read.
@@ -503,13 +536,15 @@ impl Jmap {
             if let (Some(kind), Some(account), Some(id)) =
                 (parts.next(), parts.next(), parts.next())
             {
-                wanted
-                    .entry((kind, account))
-                    .or_default()
-                    .push(id.to_owned());
+                // an occurrence carries the title of its series
+                let id = id.split('/').next().unwrap_or(id).to_owned();
+                let all = wanted.entry((kind, account)).or_default();
+                if !all.contains(&id) {
+                    all.push(id);
+                }
             }
         }
-        let mut all = HashMap::new();
+        let mut titles = HashMap::new();
         for ((kind, account), ids) in wanted {
             let (object, property) = match kind {
                 "email" => ("Email", "subject"),
@@ -521,11 +556,18 @@ impl Jmap {
                 .map_err(failed)?;
             for item in &got.list {
                 if let (Some(id), Some(text)) = (item["id"].as_str(), item[property].as_str()) {
-                    all.insert(format!("{kind}/{account}/{id}"), text.to_owned());
+                    titles.insert(format!("{kind}/{account}/{id}"), text.to_owned());
                 }
             }
         }
-        Ok(all)
+        let of = |pointer: &&str| {
+            let stored = match pointer.match_indices('/').nth(2) {
+                Some((at, _)) => &pointer[..at],
+                None => pointer,
+            };
+            Some(((*pointer).to_owned(), titles.get(stored)?.clone()))
+        };
+        Ok(ids.iter().filter_map(of).collect())
     }
 }
 

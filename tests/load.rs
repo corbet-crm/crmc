@@ -4,6 +4,7 @@
 //! 150,000 made-up messages from an inventory in under 5 seconds and under 500 MB. Run it on a release build:
 //! `cargo test --release --test load -- --ignored --nocapture`.
 
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -88,4 +89,61 @@ fn a_large_mailbox() {
     // processor time, not the clock: a busy machine must not fail the test
     assert!(cpu < 6.0);
     assert!(peak < 500 * 1024);
+}
+
+/// 20,000 made-up cards in two books: how long a question takes once they are loaded.
+#[test]
+#[ignore = "a measurement: run it on a release build"]
+fn many_cards() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cards-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (book, offset) in [("one", 0), ("two", 7_000)] {
+        let mut text = String::new();
+        for i in offset..offset + 10_000 {
+            text += &format!(
+                "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:{book}-{i}\r\nFN:Person Number{i}\r\nEMAIL:p{i}@example.net\r\nTEL:+4144{i:07}\r\nEND:VCARD\r\n"
+            );
+        }
+        std::fs::write(dir.join(format!("{book}.vcf")), text).unwrap();
+    }
+    std::fs::write(
+        dir.join("crmc.toml"),
+        "[[source]]\nname = \"one\"\nkind = \"vcard\"\npath = \"one.vcf\"\n[[source]]\nname = \"two\"\nkind = \"vcard\"\npath = \"two.vcf\"\n",
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_crmc"))
+        .args(["--config", "crmc.toml", "mcp"])
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut ask = |who: &str| {
+        let start = Instant::now();
+        let request = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"card\",\"arguments\":{{\"who\":\"{who}\"}}}}}}\n"
+        );
+        input.write_all(request.as_bytes()).unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        assert!(line.contains("\"isError\":false"), "{line}");
+        start.elapsed()
+    };
+    println!(
+        "20,000 cards, first question (reads and joins): {:?}",
+        ask("+41440008000")
+    );
+    let mut slowest = std::time::Duration::ZERO;
+    for i in 0..100 {
+        slowest = slowest.max(ask(&format!("+4144{:07}", i * 160)));
+    }
+    println!("by telephone, loaded, slowest of 100: {slowest:?}");
+    println!("by mail address: {:?}", ask("p9000@example.net"));
+    println!("by words: {:?}", ask("number16999"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(slowest.as_millis() < 300);
 }

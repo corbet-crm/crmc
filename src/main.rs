@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod answer;
+mod books;
 mod config;
 mod error;
 mod mcp;
@@ -57,6 +58,35 @@ enum Command {
     Duplicates,
     /// Try every configured source.
     Check,
+    /// The address books of the configuration.
+    Books,
+    /// One person of the proposed book made from all books.
+    Card {
+        /// An id, a mail address, a telephone number, or words of the card.
+        who: String,
+        /// Longer texts, every field with its source, and the source cards.
+        #[arg(long)]
+        full: bool,
+        /// The original text of every source card, a piece at a time.
+        #[arg(long)]
+        originals: bool,
+        /// Go on with the originals from this character.
+        #[arg(long, default_value_t = 0, requires = "originals")]
+        from: usize,
+    },
+    /// Join the address books into a proposed one. Writes to no server.
+    Plan {
+        /// Write the whole proposal to this file.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// List the joins that rest on little, not the pairs left apart.
+        #[arg(long)]
+        weak: bool,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Serve the same questions over MCP on standard input and output.
     Mcp,
 }
@@ -77,12 +107,43 @@ fn run(cli: Cli) -> Result<ExitCode> {
     let now = fixed.unwrap_or_else(clock);
     let path = config::locate(cli.config)?;
     let mut crm = Crm::new(config::Config::read(&path)?, now)?;
-    let answer = match cli.command {
+    let mut answer = match cli.command {
         Command::People(q) => crm.people(&q)?,
         Command::Person { who, subjects } => crm.person(&who, subjects)?,
         Command::Orgs => crm.orgs()?,
         Command::Duplicates => crm.duplicates()?,
         Command::Check => crm.check(),
+        Command::Books => crm.shelf.books(&crm.config)?,
+        Command::Card {
+            who,
+            full,
+            originals,
+            from,
+        } => crm
+            .shelf
+            .card(&crm.config, &who, full, originals.then_some(from))?,
+        Command::Plan {
+            out,
+            weak,
+            offset,
+            limit,
+        } => {
+            if let Some(path) = out {
+                // it holds every card: for the owner only, and never over a file that is there
+                use std::os::unix::fs::OpenOptionsExt as _;
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)
+                    .map_err(|e| {
+                        Error(format!("the proposal could not be written: {}", e.kind()))
+                    })?;
+                crm.shelf
+                    .write(&crm.config, &mut std::io::BufWriter::new(file))?;
+            }
+            crm.shelf.suggestions(&crm.config, weak, offset, limit)?
+        }
         Command::Mcp => {
             mcp::serve(
                 &mut crm,
@@ -94,8 +155,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
     };
+    text::cut(&mut answer, text::LONGEST);
     let out = if cli.json {
-        format!("{answer}\n")
+        format!("{}\n", text::json(&answer.to_string()))
     } else {
         text::render(&answer)
     };
@@ -114,7 +176,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         _ => {}
     }
     Ok(match answer["answer"].as_str() {
-        Some("candidates") => ExitCode::from(2),
+        Some("candidates" | "cards") => ExitCode::from(2),
         Some("check") if answer["ok"] != true => ExitCode::FAILURE,
         _ => ExitCode::SUCCESS,
     })
@@ -122,7 +184,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
 
 fn main() -> ExitCode {
     run(Cli::parse()).unwrap_or_else(|e| {
-        eprintln!("crmc: {e}");
+        eprintln!("crmc: {}", text::plain(&e.to_string(), text::LONGEST));
         ExitCode::FAILURE
     })
 }

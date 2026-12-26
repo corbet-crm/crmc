@@ -9,10 +9,21 @@ use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
     pub rules: RulesConfig,
+    /// The calling code for telephone numbers written without one, as `41`.
+    pub country: Option<String>,
+    /// The IANA time zone in which times of events without one are read, as `Europe/Zurich`; else UTC.
+    pub zone: Option<String>,
+    /// The most card text and cards of all address books together: what is held in memory.
+    #[serde(default = "max_bytes")]
+    pub max_bytes: usize,
+    #[serde(default = "max_cards")]
+    pub max_cards: usize,
+    #[serde(default)]
     pub source: Vec<SourceConfig>,
 }
 
@@ -29,13 +40,57 @@ pub enum SourceConfig {
         /// `env:NAME` or `file:PATH`.
         password: String,
         accounts: Vec<String>,
+        #[serde(default = "max_bytes")]
+        max_bytes: usize,
+        #[serde(default = "max_cards")]
+        max_cards: usize,
     },
+    /// A vCard file, or a folder of them.
+    Vcard {
+        name: String,
+        path: PathBuf,
+        #[serde(default = "max_bytes")]
+        max_bytes: usize,
+        #[serde(default = "max_cards")]
+        max_cards: usize,
+    },
+    /// A CardDAV server: its address books.
+    Carddav {
+        name: String,
+        url: String,
+        user: String,
+        /// `env:NAME` or `file:PATH`.
+        password: String,
+        /// Further hosts the password may go to, as `host` or `host:port`.
+        #[serde(default)]
+        also: Vec<String>,
+        #[serde(default = "max_bytes")]
+        max_bytes: usize,
+        #[serde(default = "max_cards")]
+        max_cards: usize,
+    },
+}
+
+/// The most card text read from one source, unless it says otherwise.
+pub const MAX_BYTES: usize = 64 << 20;
+/// The most cards read from one source, unless it says otherwise.
+pub const MAX_CARDS: usize = 200_000;
+
+fn max_bytes() -> usize {
+    MAX_BYTES
+}
+
+fn max_cards() -> usize {
+    MAX_CARDS
 }
 
 impl SourceConfig {
     pub fn name(&self) -> &str {
         match self {
-            SourceConfig::Inventory { name, .. } | SourceConfig::Jmap { name, .. } => name,
+            SourceConfig::Inventory { name, .. }
+            | SourceConfig::Jmap { name, .. }
+            | SourceConfig::Vcard { name, .. }
+            | SourceConfig::Carddav { name, .. } => name,
         }
     }
 }
@@ -83,6 +138,15 @@ impl Config {
         if config.source.is_empty() {
             return Err(Error("the configuration names no [[source]]".into()));
         }
+        if config
+            .zone
+            .as_deref()
+            .is_some_and(|z| calz::zone(z).is_none())
+        {
+            return Err(Error(
+                "`zone` is not a time zone of the zone database".into(),
+            ));
+        }
         let mut names = BTreeSet::new();
         if !config
             .source
@@ -94,8 +158,10 @@ impl Config {
         let base = path.parent().unwrap_or(Path::new("."));
         for source in &mut config.source {
             match source {
-                SourceConfig::Inventory { path, .. } => *path = resolve(base, path),
-                SourceConfig::Jmap { password, .. } => {
+                SourceConfig::Inventory { path, .. } | SourceConfig::Vcard { path, .. } => {
+                    *path = resolve(base, path);
+                }
+                SourceConfig::Jmap { password, .. } | SourceConfig::Carddav { password, .. } => {
                     if let Some(file) = password.strip_prefix("file:") {
                         *password = format!("file:{}", resolve(base, Path::new(file)).display());
                     } else if !password.starts_with("env:") {

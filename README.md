@@ -4,7 +4,7 @@
 **Security and dependencies:** watched by Renovate (with OSV vulnerability alerts); an update is merged only when its tests pass. See the [security policy](SECURITY.md).
 <!-- ccid:security:end -->
 
-The command line of the CRM family (the `c` letter): who your people are, when you last had contact, and whom you have lost touch with. It only reads: nothing is stored, nothing is changed anywhere, no model is involved. The rules live in [`crml`](https://git.corbet.ch/corbet-crm/crml).
+The command line of the CRM family (the `c` letter): who your people are, when you last had contact, whom you have lost touch with, and one view over your address books. It only reads: nothing is stored, nothing is changed anywhere, no model is involved. The rules live in [`crml`](https://git.corbet.ch/corbet-crm/crml).
 
 ## First example
 
@@ -33,8 +33,11 @@ name  address                  organisation  first       last        sent  recv 
 | `crmc orgs` | organisations with their people |
 | `crmc duplicates` | addresses that may be one person, with the reason |
 | `crmc people --left-out [--find TEXT]` | instead of people: the addresses written to or met that a rule keeps out, each with the rule (`list`, `role`, `relay`, `pattern`, `mass`) |
-| `crmc check` | tries every configured source and says what it can read; how many addresses each rule kept out; the addresses that sent mail but are not declared as own |
-| `crmc mcp` | the same questions for agents, over MCP on standard input and output (tools `people`, `person`, `orgs`, `duplicates`, `check`) |
+| `crmc check` | tries every configured source, address books included, and says what it can read (exit code 1 when one fails); how many addresses each rule kept out; the addresses that sent mail but are not declared as own |
+| `crmc books` | the address books, their cards, and what of them could not be read |
+| `crmc card WHO [--full] [--originals [--from N]]` | one person of all address books joined, with what each join rests on; WHO is an id, mail address, telephone number or words. `--full` adds every field with its source and the source cards. `--originals` adds the text of each source card as written (from a mail server: its JSContact card), 4000 characters at a time, `--from` to go on. Exit code 2 and a list when several match |
+| `crmc plan [--out FILE] [--weak] [--offset N] [--limit N]` | the proposed joined book and the pairs left apart, each with the reason; with `--weak` the joins that rest on little (same name and telephone number) instead. `--out` writes it to a new file for its owner only. Nothing is written to a server |
+| `crmc mcp` | the same questions for agents, over MCP on standard input and output (tools `people`, `person`, `orgs`, `duplicates`, `books`, `card` with `originals`, `suggestions` with `weak`, `check`) |
 
 Everywhere: `--json` for a versioned shape (`"version": 1`), `--config FILE`, `--now YYYY-MM-DD` to answer as of a day.
 
@@ -45,13 +48,43 @@ Everywhere: `--json` for a versioned shape (`"version": 1`), `--config FILE`, `-
 | Source kind | Reads |
 |---|---|
 | `inventory` | a file written by `cmli survey` (SQLite, opened read only): headers of an old mailbox. No names. Drafts, junk and trash are left out |
-| `jmap` | a mail server: mail headers (never a body), calendar events with every past occurrence of recurring ones, address book cards. Through the shared client [`cmll`](https://git.corbet.ch/corbet-mail/cmll) in its read-only mode. Drafts, junk and trash are left out |
+| `jmap` | a mail server: mail headers (never a body), calendar events with every past occurrence of recurring ones (expanded here, by `calz`), address book cards. Through the shared client [`cmll`](https://git.corbet.ch/corbet-mail/cmll) in its read-only mode. Drafts, junk and trash are left out |
 
 For `jmap`: `url` (https; plain http to this machine only), `user`, `password` as `env:NAME` or `file:PATH` (never the password itself), and `accounts`, the names of the accounts to read.
 
+| Source kind | Address books |
+|---|---|
+| `jmap` | the contacts of each account |
+| `vcard` | a vCard file, or a folder of `.vcf` files (`path`) |
+| `carddav` | every address book of a CardDAV server (`url`, `user`, `password`, `also`) |
+
+`vcard` and `carddav` books feed `books`, `card` and `plan`, not `people`, `person` or `orgs`: those come from mail and calendar (`jmap`, `inventory`). With only address books they answer that (`no_contact_sources`) instead of an empty table.
+
+**Where a CardDAV password goes:** only to the scheme, host and port of `url`, and to the hosts in `also = ["p01.dav.example.org"]` (`host` or `host:port`). A redirect or an address in an answer that leads anywhere else is an error that names the host; nothing is sent there. Plain `http` to this machine only.
+
+## Limits and what is left out
+
+| Limit | Value |
+|---|---|
+| card text read from one address book source | `max_bytes` of the source, 64 MiB |
+| cards read from one address book source | `max_cards` of the source, 200000 |
+| card text of all address books together | `max_bytes` at the top of the file, 64 MiB |
+| cards of all address books together | `max_cards` at the top of the file, 200000 |
+| CardDAV | 20 s to connect, 120 s for an answer, 64 MiB for one answer |
+| one vCard | 4 MiB, 50000 lines |
+| text in an answer | cut at 500 characters for cards (4000 with `--full` and for originals), 4096 elsewhere; the file of `plan --out` is not cut |
+
+`books`, `card`, `suggestions` and the file of `plan` carry `incomplete` when something is missing: cards refused, a source that could not be read, a mail account without contacts, a cap reached (with the number left, where it is known), cards a server lists and does not hand out. When no source can be read there is no answer. Control characters, direction marks and line separators are written out as `\uXXXX` in every output.
+
+**Memory** is bounded by the two caps over all books. Measured on a release build: 30,000 cards in two books below 70 MB; 200,000 cards (54 MB of vCards) with 340,000 pairs left apart 570 MB; 291,504 cards (34 MB) with the caps raised 620 MB and 13 s. Raise the caps only with memory to spare.
+
+**Events without a zone** (floating times) are read in `zone = "Europe/Zurich"`, set at the top of the file; without it in UTC, and the answers about contact and `check` then count the meetings so read (`floating_read_as_utc_total`). An all-day date stays that date in every zone. An event that cannot be given a time (an unknown time zone, a rule finer than daily, and the like) counts as no contact; the answers about people and `check` count such events (`not_placed_total`) and name them (`from_events`).
+
+`country` is the calling code for telephone numbers written without one, as `country = "41"`. The rules of joining are in [`crmb`](https://git.corbet.ch/corbet-crm/crmb).
+
 Trash is left out, the owner's own sent mail included, so that an answer does not change on the day a server empties it.
 
-A command reads every source anew. `crmc mcp` keeps what it has read in memory while it runs, never on disk, and asks only for what changed: a mail server by the changes since the last read (one request per account when there are none; when it cannot say what changed, that part is read again, and a calendar with any change is read again as a whole), an inventory file when its size, time or inode (or that of its write-ahead log) differ. When a source cannot be read, there is no answer (`check` says why).
+A command reads every source anew. `crmc mcp` keeps what it has read in memory while it runs, never on disk, and asks only for what changed: of the address books a vCard file, a CardDAV book or a mail account is read again only when it changed (cards are held as their text); a mail server by the changes since the last read (one request per account when there are none; when it cannot say what changed, that part is read again, and a calendar with any change is read again as a whole), an inventory file when its size, time or inode (or that of its write-ahead log) differ. When a mail or inventory source cannot be read, the questions about people and contact have no answer (`check` says why); the address book answers go on without the source and say so.
 
 ## The rules
 
@@ -74,7 +107,7 @@ A command reads every source anew. `crmc mcp` keeps what it has read in memory w
 ```sh
 cargo build --release --locked
 cargo test --locked
-cargo test --release --test load -- --ignored --nocapture   # 150,000 messages: time and memory
+cargo test --release --test load -- --ignored --nocapture   # 150,000 messages and 20,000 cards: time and memory
 ```
 
 The test on a real server needs `CRMC_TEST_STALWART` (the Stalwart server program) and `CRMC_TEST_STALWART_CLI`; without them it says that it is skipped. It starts a throwaway server on this machine and checks that reading changes no state.

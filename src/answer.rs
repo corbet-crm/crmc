@@ -13,6 +13,12 @@ use std::collections::{BTreeMap, HashMap};
 /// The version of the JSON shapes. It changes when a field changes its meaning or goes away.
 pub const VERSION: u32 = 1;
 
+/// The most events without a time named in one answer; all are counted.
+const UNPLACED_NAMED: usize = 20;
+
+const NO_CONTACTS: &str = "people, person, orgs and duplicates come from mail and calendar (source kinds jmap and \
+inventory); vcard and carddav address books do not feed them. Use books, card or plan (its suggestions are the possible duplicates).";
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Sort {
     #[default]
@@ -43,6 +49,9 @@ pub struct PeopleQuery {
 }
 
 pub struct Crm {
+    /// For the address books.
+    pub config: Config,
+    pub shelf: crate::books::Shelf,
     sources: Vec<Source>,
     pub rules: Rules,
     pub now: i64,
@@ -51,8 +60,15 @@ pub struct Crm {
 impl Crm {
     pub fn new(config: Config, now: i64) -> Result<Crm> {
         let rules = Rules::new(&config.rules).map_err(|e| Error(e.to_string()))?;
-        let sources = config.source.iter().map(Source::new).collect();
+        let zone = config.zone.as_deref();
+        let sources = config
+            .source
+            .iter()
+            .filter_map(|s| Source::new(s, zone))
+            .collect();
         Ok(Crm {
+            config,
+            shelf: Default::default(),
             sources,
             rules,
             now,
@@ -68,7 +84,37 @@ impl Crm {
         Ok(Book::build(input, &self.rules, self.now))
     }
 
+    /// An answer about contact also names the events that could not be given a time.
+    fn said(&self, mut answer: Value) -> Value {
+        let as_utc: usize = self.sources.iter().map(|s| s.read_as_utc(self.now)).sum();
+        if as_utc > 0 {
+            answer["floating_read_as_utc_total"] = json!(as_utc);
+        }
+        let all: Vec<_> = self.sources.iter().flat_map(Source::unplaced).collect();
+        if !all.is_empty() {
+            let named: Vec<Value> = all
+                .iter()
+                .take(UNPLACED_NAMED)
+                .map(|u| json!({"event": u.pointer, "why": u.why, "title": u.title}))
+                .collect();
+            answer["not_placed_total"] = json!(all.len());
+            // titles are text of others
+            answer["from_events"] = json!({"not_placed": named});
+        }
+        answer
+    }
+
+    /// The answer about contact when no source has any: an empty table would say that nobody is there.
+    fn no_contacts(&self) -> Option<Value> {
+        self.sources.is_empty().then(
+            || json!({"version": VERSION, "answer": "no_contact_sources", "note": NO_CONTACTS}),
+        )
+    }
+
     pub fn people(&mut self, q: &PeopleQuery) -> Result<Value> {
+        if let Some(answer) = self.no_contacts() {
+            return Ok(answer);
+        }
         let before =
             match &q.quiet {
                 Some(span) => Some(time::before(self.now, span).ok_or_else(|| {
@@ -78,7 +124,7 @@ impl Crm {
             };
         let book = self.book()?;
         if q.left_out {
-            return Ok(left_out(&book, q.find.as_deref()));
+            return Ok(self.said(left_out(&book, q.find.as_deref())));
         }
         let org_names = org_names(&book);
         let has = |text: &Option<String>, needle: &str| {
@@ -127,7 +173,7 @@ impl Crm {
             }
         }
         let rows: Vec<Value> = people.iter().map(|p| self.row(p, &org_names)).collect();
-        Ok(json!({"version": VERSION, "answer": "people", "people": rows}))
+        Ok(self.said(json!({"version": VERSION, "answer": "people", "people": rows})))
     }
 
     fn row(&self, p: &Person, org_names: &BTreeMap<String, String>) -> Value {
@@ -148,6 +194,9 @@ impl Crm {
 
     /// Everything about one person; `who` is an address, or a part of a name or address.
     pub fn person(&mut self, who: &str, with_subjects: bool) -> Result<Value> {
+        if let Some(answer) = self.no_contacts() {
+            return Ok(answer);
+        }
         let book = self.book()?;
         let org_names = org_names(&book);
         let needle = who.trim().to_lowercase();
@@ -176,7 +225,9 @@ impl Crm {
             [p] => *p,
             several => {
                 let rows: Vec<Value> = several.iter().map(|p| self.row(p, &org_names)).collect();
-                return Ok(json!({"version": VERSION, "answer": "candidates", "people": rows}));
+                return Ok(
+                    self.said(json!({"version": VERSION, "answer": "candidates", "people": rows}))
+                );
             }
         };
         let subjects = if with_subjects {
@@ -221,7 +272,7 @@ impl Crm {
                 entry
             })
             .collect();
-        Ok(json!({"version": VERSION, "answer": "person", "person": person}))
+        Ok(self.said(json!({"version": VERSION, "answer": "person", "person": person})))
     }
 
     /// Read at the sources, now.
@@ -248,6 +299,9 @@ impl Crm {
     }
 
     pub fn orgs(&mut self) -> Result<Value> {
+        if let Some(answer) = self.no_contacts() {
+            return Ok(answer);
+        }
         let book = self.book()?;
         let by_id: HashMap<&str, &Person> =
             book.persons.iter().map(|p| (p.id.as_str(), p)).collect();
@@ -268,17 +322,45 @@ impl Crm {
                 json!({"domain": o.domain, "name": o.name, "people": people})
             })
             .collect();
-        Ok(json!({"version": VERSION, "answer": "orgs", "organisations": orgs}))
+        Ok(self.said(json!({"version": VERSION, "answer": "orgs", "organisations": orgs})))
     }
 
     pub fn duplicates(&mut self) -> Result<Value> {
+        if let Some(answer) = self.no_contacts() {
+            return Ok(answer);
+        }
         let suggestions: Vec<Value> = self
             .book()?
             .suggestions
             .iter()
             .map(|s| json!({"name": s.name, "addresses": s.addresses, "reason": s.reason}))
             .collect();
-        Ok(json!({"version": VERSION, "answer": "duplicates", "suggestions": suggestions}))
+        Ok(self
+            .said(json!({"version": VERSION, "answer": "duplicates", "suggestions": suggestions})))
+    }
+
+    /// The address books beside the sources of contact: every configured source is tried and listed once,
+    /// in the order of the configuration.
+    fn check_books(&mut self, sources: &mut Vec<Value>) {
+        let (books, failed) = self.shelf.check(&self.config);
+        let mut all = std::mem::take(sources);
+        for source in &self.config.source {
+            let name = source.name();
+            let at = all.iter().position(|s| s["name"] == name);
+            let mut entry = match at {
+                Some(at) => all.remove(at),
+                None => match books.iter().find(|b| b.0 == name) {
+                    Some((_, kind, cards, unreadable)) => json!({"name": name, "kind": kind,
+                        "ok": true, "cards": cards, "unreadable": unreadable}),
+                    None => json!({"name": name, "kind": crate::books::kind(source), "ok": true}),
+                },
+            };
+            if let Some((_, why)) = failed.iter().find(|f| f.0 == name) {
+                entry["ok"] = json!(false);
+                entry["error"] = json!(why);
+            }
+            sources.push(entry);
+        }
     }
 
     /// Tries every source and says what it can read. `ok` is false when one failed.
@@ -297,11 +379,14 @@ impl Crm {
                 }
             });
         }
+        self.check_books(&mut sources);
         let ok = sources.iter().all(|s| s["ok"] == true);
         let book = Book::build(input, &self.rules, self.now);
-        json!({"version": VERSION, "answer": "check", "ok": ok, "sources": sources,
+        self.said(
+            json!({"version": VERSION, "answer": "check", "ok": ok, "sources": sources,
                "people": book.persons.len(), "left_out": kept_out_counts(&book),
-               "sent_from_undeclared_addresses": book.undeclared_own})
+               "sent_from_undeclared_addresses": book.undeclared_own}),
+        )
     }
 }
 

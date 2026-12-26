@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
 # SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 
+# country = "41"                    # for telephone numbers in address books written without it
+# zone = "Europe/Zurich"            # for events without a time zone; else UTC
+
 [rules]
 own = ["me@example.org"]          # every plus form of it too
 # same = [["ann@roofing.example.com", "ann@example.net"]]
@@ -23,3 +26,15 @@ path = "mail.sqlite"              # relative to this file
 # user = "me@example.org"
 # password = "file:~/.config/crmc/password"   # or env:NAME
 # accounts = ["me@example.org"]
+
+# [[source]]
+# name = "contacts"
+# kind = "carddav"
+# url = "https://dav.example.org"
+# user = "me@example.org"
+# password = "env:DAV_PASSWORD"
+
+# [[source]]
+# name = "export"
+# kind = "vcard"
+# path = "contacts.vcf"             # or a folder of .vcf files

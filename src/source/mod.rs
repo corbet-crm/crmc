@@ -6,6 +6,8 @@
 mod inventory;
 mod jmap;
 
+pub use jmap::{Unplaced, secret};
+
 use crate::config::SourceConfig;
 use crate::error::{Error, Result};
 use crml::Input;
@@ -31,8 +33,10 @@ pub enum Source {
 }
 
 impl Source {
-    pub fn new(config: &SourceConfig) -> Source {
-        match config {
+    /// `None` for a source that only holds an address book.
+    pub fn new(config: &SourceConfig, zone: Option<&str>) -> Option<Source> {
+        Some(match config {
+            SourceConfig::Vcard { .. } | SourceConfig::Carddav { .. } => return None,
             SourceConfig::Inventory { name, path } => Source::Inventory {
                 name: name.clone(),
                 path: path.clone(),
@@ -44,11 +48,12 @@ impl Source {
                 user,
                 password,
                 accounts,
+                ..
             } => Source::Jmap(
-                Box::new(jmap::Jmap::new(name, url, user, password, accounts)),
+                Box::new(jmap::Jmap::new(name, url, user, password, accounts, zone)),
                 name.clone(),
             ),
-        }
+        })
     }
 
     pub fn name(&self) -> &str {
@@ -61,6 +66,22 @@ impl Source {
         match self {
             Source::Inventory { .. } => "inventory",
             Source::Jmap(..) => "jmap",
+        }
+    }
+
+    /// The events that could not be given a time, as of the last read.
+    pub fn unplaced(&self) -> Vec<&Unplaced> {
+        match self {
+            Source::Inventory { .. } => Vec::new(),
+            Source::Jmap(server, _) => server.unplaced().collect(),
+        }
+    }
+
+    /// The meetings of the last read whose time was read as UTC for want of a zone.
+    pub fn read_as_utc(&self, now: i64) -> usize {
+        match self {
+            Source::Inventory { .. } => 0,
+            Source::Jmap(server, _) => server.read_as_utc(now),
         }
     }
 

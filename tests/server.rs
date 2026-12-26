@@ -784,3 +784,263 @@ fn a_running_server_follows_the_changes() {
     assert!(requests > 8, "read again as a whole: {requests} requests");
     assert_eq!(again, server.run(&["people", "--sort", "name"]));
 }
+
+/// `books`, `card` and `plan` over the two ways to a server's address books, which hold the same cards.
+#[test]
+fn address_books_are_read_by_jmap_and_carddav_and_joined() {
+    let Some((stalwart, cli)) = tools() else {
+        return;
+    };
+    let server = Server::start(&stalwart, &cli);
+    let account = server.owner();
+    let book = account.first("AddressBook");
+    account.create("AddressBook", vec![json!({"name": "Second"})]);
+    let other = account
+        .ids("AddressBook")
+        .into_iter()
+        .find(|id| *id != book)
+        .unwrap();
+    let card = |book: &str, uid: &str, name: &str, mail: &str, phone: &str| {
+        json!({"@type": "Card", "version": "1.0", "uid": uid, "addressBookIds": {book: true},
+               "name": {"full": name}, "emails": {"e1": {"address": mail}},
+               "phones": {"p1": {"number": phone}}})
+    };
+    account.create(
+        "ContactCard",
+        vec![
+            card(
+                &book,
+                "urn:uuid:00000000-0000-4000-8000-000000000001",
+                "Dana Example",
+                "dana@example.net",
+                "+41 44 000 00 01",
+            ),
+            card(
+                &book,
+                "plain-2",
+                "Kim Muster",
+                "kim@example.net",
+                "+41 44 000 00 02",
+            ),
+            card(
+                &other,
+                "plain-3",
+                "Kim Muster",
+                "kim@example.net",
+                "+41 44 000 00 03",
+            ),
+        ],
+    );
+    std::fs::write(server.dir.join("password"), format!("{PASSWORD}\n")).unwrap();
+    let configure = |jmap: &str, dav: &str| {
+        let login = format!(
+            "url = \"{}\"\nuser = \"{OWNER}\"\npassword = \"file:password\"\n",
+            server.url
+        );
+        std::fs::write(
+            server.dir.join("crmc.toml"),
+            format!(
+                "[[source]]\nname = \"{jmap}\"\nkind = \"jmap\"\n{login}accounts = [\"{OWNER}\"]\n[[source]]\nname = \"{dav}\"\nkind = \"carddav\"\n{login}"
+            ),
+        )
+        .unwrap();
+    };
+    configure("server", "dav");
+    let before = account.states();
+
+    let books = server.run(&["books"]);
+    assert_eq!(books["total_cards"], 6, "{books}");
+    let kinds: Vec<&str> = books["books"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["jmap", "carddav", "carddav"], "{books}");
+
+    let dana = server.run(&["card", "dana@example.net"]);
+    assert_eq!(dana["id"], "00000000-0000-4000-8000-000000000001", "{dana}");
+    assert_eq!(dana["books"].as_array().unwrap().len(), 2, "{dana}");
+    let kim = server.run(&["card", "+41440000003"]);
+    assert_eq!(kim["answer"], "card", "{kim}");
+    assert_eq!(server.run(&["card", "kim muster"])["id"], kim["id"]);
+    let plan = server.run(&["plan", "--out", "proposal.json"]);
+    assert_eq!(plan["counts"]["cards"], 6, "{plan}");
+    assert_eq!(plan["counts"]["people"], 2, "{plan}");
+    assert!(server.dir.join("proposal.json").is_file());
+    // the names in the configuration are no part of an id
+    configure("renamed", "also-renamed");
+    assert_eq!(server.run(&["card", "+41440000003"])["id"], kim["id"]);
+    assert_eq!(account.states(), before, "reading changed the server");
+
+    // a running server keeps what it read and notices a change on either way
+    let mut mcp = Mcp::start(&server);
+    let asked = mcp.ask("card", json!({"who": "+41440000003"}));
+    assert_eq!(asked["id"], kim["id"], "{asked}");
+    let requests = server.requests.load(Ordering::SeqCst);
+    mcp.ask("card", json!({"who": "+41440000001"}));
+    let again = server.requests.load(Ordering::SeqCst) - requests;
+    assert!(again <= 8, "{again} requests to see that nothing changed");
+    account.create(
+        "ContactCard",
+        vec![card(
+            &other,
+            "plain-4",
+            "New Person",
+            "new@example.net",
+            "+41 44 000 00 04",
+        )],
+    );
+    assert_eq!(mcp.ask("books", json!({}))["total_cards"], 8);
+    let new = mcp.ask("card", json!({"who": "+41440000004"}));
+    assert_eq!(new["books"].as_array().unwrap().len(), 2, "{new}");
+}
+
+#[test]
+fn series_are_expanded_here_and_floating_times_read_in_the_zone() {
+    let Some((stalwart, cli)) = tools() else {
+        return;
+    };
+    let server = Server::start(&stalwart, &cli);
+    let account = server.owner();
+    let calendar = account.first("Calendar");
+    let event = |uid: &str, start: &str, guest: &str| {
+        json!({"@type": "Event", "calendarIds": {calendar.clone(): true}, "uid": uid, "title": uid,
+               "start": start, "duration": "PT1H",
+               "organizerCalendarAddress": format!("mailto:{OWNER}"),
+               "participants": {
+                   "o": {"@type": "Participant", "calendarAddress": format!("mailto:{OWNER}"),
+                         "roles": {"owner": true}, "participationStatus": "accepted"},
+                   "g": {"@type": "Participant", "calendarAddress": format!("mailto:{guest}"),
+                         "roles": {"attendee": true}, "participationStatus": "accepted"}}})
+    };
+    // 13,000 past dates: a server's own expansion leaves such a series out
+    let mut daily = event("daily", "1990-01-01T10:00:00", "old@example.net");
+    daily["timeZone"] = json!("Europe/Zurich");
+    daily["recurrenceRule"] = json!({"@type": "RecurrenceRule", "frequency": "daily"});
+    // half past midnight in Auckland is the day before in UTC
+    let floating = event("floating", "2025-03-01T00:30:00", "far@example.net");
+    let mut hourly = event("hourly", "2025-01-01T10:00:00", "never@example.net");
+    hourly["recurrenceRule"] =
+        json!({"@type": "RecurrenceRule", "frequency": "hourly", "count": 3});
+    account.create("CalendarEvent", vec![daily, floating, hourly]);
+    server.configure();
+    let config = std::fs::read_to_string(server.dir.join("crmc.toml")).unwrap();
+    std::fs::write(
+        server.dir.join("crmc.toml"),
+        format!("zone = \"Pacific/Auckland\"\n{config}"),
+    )
+    .unwrap();
+    let before = account.states();
+
+    let old = server.run(&["person", "old@example.net"]);
+    let person = &old["person"];
+    assert_eq!(person["first"], "1990-01-01", "{person}");
+    assert_eq!(person["last"], "2026-05-31");
+    assert_eq!(person["meetings"], 13_300);
+    let far = server.run(&["person", "far@example.net", "--subjects"]);
+    assert_eq!(far["person"]["last"], "2025-02-28", "{far}");
+    assert_eq!(far["person"]["timeline"][0]["subject"], "floating");
+    // what cannot be placed is counted and named
+    assert_eq!(far["not_placed_total"], 1, "{far}");
+    assert_eq!(far["from_events"]["not_placed"][0]["title"], "hourly");
+    let one = server.run(&["person", "old@example.net", "--subjects"]);
+    let timeline = one["person"]["timeline"].as_array().unwrap();
+    assert!(timeline.iter().all(|t| t["subject"] == "daily"));
+    assert_eq!(account.states(), before, "reading changes no state");
+}
+
+#[test]
+fn cards_of_a_server_are_joined_with_a_file_and_read_again_when_they_change() {
+    let Some((stalwart, cli)) = tools() else {
+        return;
+    };
+    let server = Server::start(&stalwart, &cli);
+    let account = server.owner();
+    account.fill();
+    server.configure();
+    std::fs::write(
+        server.dir.join("file.vcf"),
+        "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ann Example\r\nEMAIL:ann@example.org\r\nEND:VCARD\r\n",
+    )
+    .unwrap();
+    let config = std::fs::read_to_string(server.dir.join("crmc.toml")).unwrap();
+    std::fs::write(
+        server.dir.join("crmc.toml"),
+        format!("{config}[[source]]\nname = \"file\"\nkind = \"vcard\"\npath = \"file.vcf\"\n"),
+    )
+    .unwrap();
+    let before = account.states();
+    let mut mcp = Mcp::start(&server);
+    let card = mcp.ask("card", json!({"who": "ann@example.org", "originals": true}));
+    assert_eq!(card["books"], json!(["file", "server"]), "{card}");
+    let forms: Vec<&str> = card["from_cards"]["originals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["form"].as_str().unwrap())
+        .collect();
+    assert!(
+        forms.contains(&"vcard") && forms.contains(&"jscontact"),
+        "{card}"
+    );
+    assert_eq!(account.states(), before, "reading changes no state");
+    let book = account.first("AddressBook");
+    account.create(
+        "ContactCard",
+        vec![json!({"@type": "Card", "version": "1.0",
+        "addressBookIds": {book: true}, "uid": "urn:uuid:00000000-0000-4000-8000-000000000002",
+        "name": {"full": "Zed Example"}, "emails": {"a": {"address": "zed@example.org"}}})],
+    );
+    let zed = mcp.ask("card", json!({"who": "zed@example.org"}));
+    assert_eq!(zed["books"], json!(["server"]), "{zed}");
+}
+
+#[test]
+fn an_all_day_date_stays_and_times_without_zone_read_as_utc_are_counted() {
+    let Some((stalwart, cli)) = tools() else {
+        return;
+    };
+    let server = Server::start(&stalwart, &cli);
+    let account = server.owner();
+    let calendar = account.first("Calendar");
+    let event = |uid: &str, start: &str, more: Value| {
+        let mut e = json!({"@type": "Event", "calendarIds": {calendar.clone(): true}, "uid": uid,
+            "title": uid, "start": start, "duration": "P1D",
+            "organizerCalendarAddress": format!("mailto:{OWNER}"),
+            "participants": {
+                "o": {"@type": "Participant", "calendarAddress": format!("mailto:{OWNER}"),
+                      "roles": {"owner": true}, "participationStatus": "accepted"},
+                "g": {"@type": "Participant", "calendarAddress": format!("mailto:{uid}@example.net"),
+                      "roles": {"attendee": true}, "participationStatus": "accepted"}}});
+        for (k, v) in more.as_object().unwrap() {
+            e[k.as_str()] = v.clone();
+        }
+        e
+    };
+    account.create(
+        "CalendarEvent",
+        vec![
+            event(
+                "allday",
+                "2026-03-10T00:00:00",
+                json!({"showWithoutTime": true}),
+            ),
+            event(
+                "floating",
+                "2026-03-10T00:30:00",
+                json!({"duration": "PT1H"}),
+            ),
+        ],
+    );
+    server.configure();
+    let config = std::fs::read_to_string(server.dir.join("crmc.toml")).unwrap();
+    for zone in [None, Some("Pacific/Auckland"), Some("America/Los_Angeles")] {
+        let line = zone.map_or(String::new(), |z| format!("zone = \"{z}\"\n"));
+        std::fs::write(server.dir.join("crmc.toml"), format!("{line}{config}")).unwrap();
+        let answer = server.run(&["person", "allday@example.net"]);
+        assert_eq!(answer["person"]["last"], "2026-03-10", "{zone:?} {answer}");
+        let counted = &answer["floating_read_as_utc_total"];
+        assert_eq!(counted.as_u64(), zone.is_none().then_some(1), "{answer}");
+    }
+}

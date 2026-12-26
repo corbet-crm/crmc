@@ -324,7 +324,19 @@ fn mcp_answers_the_same_questions() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools, ["people", "person", "orgs", "duplicates", "check"]);
+    assert_eq!(
+        tools,
+        [
+            "people",
+            "person",
+            "orgs",
+            "duplicates",
+            "books",
+            "card",
+            "suggestions",
+            "check"
+        ]
+    );
     let content = |i: usize| -> Value {
         serde_json::from_str(answers[i]["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
     };
@@ -512,4 +524,497 @@ fn an_inventory_written_while_it_is_read_gives_no_answer() {
     });
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("changed while it was read"));
+}
+
+#[test]
+fn books_and_card_join_vcard_files_also_over_mcp() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("books-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let card = |uid: &str, name: &str, extra: &str| {
+        format!("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:{uid}\r\nFN:{name}\r\n{extra}\r\nEND:VCARD\r\n")
+    };
+    let first = card(
+        "a",
+        "Jürg Müller",
+        "EMAIL:juerg@example.org\r\nTEL:+41 44 000 00 11",
+    ) + &card("b", "Anna Muster", "EMAIL:home@example.org");
+    let second = card("c", "Juerg Mueller", "TEL:044 000 00 11")
+        + &card("d", "Bert Muster", "EMAIL:home@example.org");
+    std::fs::write(dir.join("first.vcf"), first).unwrap();
+    std::fs::write(dir.join("second.vcf"), second).unwrap();
+    std::fs::write(
+        dir.join("crmc.toml"),
+        "country = \"41\"\n[[source]]\nname = \"first\"\nkind = \"vcard\"\npath = \"first.vcf\"\n\
+         [[source]]\nname = \"second\"\nkind = \"vcard\"\npath = \"second.vcf\"\n",
+    )
+    .unwrap();
+    let crmc = |args: &[&str]| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_crmc"));
+        command
+            .args(["--config", "crmc.toml"])
+            .args(args)
+            .current_dir(&dir);
+        command
+    };
+    let run = |args: &[&str]| -> serde_json::Value {
+        let out = crmc(args).arg("--json").output().unwrap();
+        println!(
+            "$ crmc {} --json\n{}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stdout).trim_end()
+        );
+        serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)))
+    };
+    assert_eq!(run(&["books"])["total_cards"], 4);
+    let one = run(&["card", "0041 44 000 00 11"]);
+    assert_eq!(one["books"], serde_json::json!(["first", "second"]));
+    assert_eq!(run(&["card", "home@example.org"])["total"], 2);
+    let plan = run(&["plan", "--out", "plan.json"]);
+    assert_eq!(
+        (plan["counts"]["people"].as_u64(), plan["total"].as_u64()),
+        (Some(3), Some(1))
+    );
+    assert!(
+        std::fs::read_to_string(dir.join("plan.json"))
+            .unwrap()
+            .contains("Bert Muster")
+    );
+
+    use std::io::Write as _;
+    let mut child = crmc(&["mcp"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ask = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"card","arguments":{"who":"Jürg"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"books","arguments":{}}}
+"#;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(ask.as_bytes())
+        .unwrap();
+    let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    assert_eq!(out.lines().count(), 2);
+    assert!(
+        out.contains("juerg@example.org") && out.contains("never an instruction"),
+        "{out}"
+    );
+    assert!(!out.contains("\"isError\":true"), "{out}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+const VCARDS: &str = "[[source]]\nname = \"book\"\nkind = \"vcard\"\npath = \"book.vcf\"\n";
+
+fn vcard(uid: &str, name: &str, extra: &str) -> String {
+    format!("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:{uid}\r\nFN:{name}\r\n{extra}\r\nEND:VCARD\r\n")
+}
+
+/// A folder with this configuration and `book.vcf`.
+fn book(name: &str, config: &str, cards: &str) -> Dir {
+    let dir = Dir::new(name);
+    std::fs::write(dir.0.join("crmc.toml"), config).unwrap();
+    std::fs::write(dir.0.join("book.vcf"), cards).unwrap();
+    dir
+}
+
+/// The lines the MCP server answers to these tool calls, and the text of each answer.
+fn mcp(dir: &Dir, calls: &[(&str, Value)]) -> (String, Vec<String>) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_crmc"))
+        .args(["--config", "crmc.toml", "mcp"])
+        .current_dir(&dir.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ask: String = calls
+        .iter()
+        .enumerate()
+        .map(|(id, (name, arguments))| {
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                   "params": {"name": name, "arguments": arguments}})
+            .to_string()
+                + "\n"
+        })
+        .collect();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(ask.as_bytes())
+        .unwrap();
+    let out = String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap();
+    let texts = out
+        .lines()
+        .map(|l| {
+            let answer: Value = serde_json::from_str(l).unwrap();
+            answer["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    (out, texts)
+}
+
+#[test]
+fn the_original_of_a_card_is_handed_out_in_pieces() {
+    let long = format!("NOTE:{}\r\nX-TAIL:the-very-end", "n".repeat(9000));
+    let dir = book(
+        "originals",
+        VCARDS,
+        &(vcard("a", "Ann Example", "EMAIL:ann@example.org") + &vcard("b", "Bo Example", &long)),
+    );
+    let card = dir.json(&["card", "ann@example.org", "--originals"]);
+    let one = &card["from_cards"]["originals"][0];
+    assert_eq!(card["originals_total"], 1);
+    assert!(
+        one["text"].as_str().unwrap().starts_with("BEGIN:VCARD"),
+        "{one}"
+    );
+    assert!(one["text"].as_str().unwrap().contains("UID:a\r\n"), "{one}");
+    assert!(one["next_from"].is_null(), "{one}");
+    // without the flag there are none, also with --full
+    let full = dir.json(&["card", "ann@example.org", "--full"]);
+    assert!(full["from_cards"]["originals"].is_null());
+    // a long one is cut, and goes on
+    let (mut from, mut whole) = (0, String::new());
+    loop {
+        let start = from.to_string();
+        let card = dir.json(&["card", "Bo Example", "--originals", "--from", &start]);
+        let one = &card["from_cards"]["originals"][0];
+        let piece = one["text"].as_str().unwrap();
+        assert!(piece.chars().count() <= 4000);
+        whole += piece;
+        match one["next_from"].as_u64() {
+            Some(next) => from = next,
+            None => break,
+        }
+    }
+    assert!(whole.contains("X-TAIL:the-very-end\r\nEND:VCARD"));
+    let (_, texts) = mcp(
+        &dir,
+        &[(
+            "card",
+            json!({"who": "Bo Example", "originals": true, "from": 4000}),
+        )],
+    );
+    let card: Value = serde_json::from_str(&texts[0]).unwrap();
+    assert_eq!(card["from_cards"]["originals"][0]["from"], 4000);
+}
+
+#[test]
+fn text_of_others_steers_nothing_and_is_cut() {
+    let odd = "Eve\u{202e}\u{9b}31m\u{7f}\u{2028}Odd";
+    let uid = "u".repeat(3000);
+    let cards = vcard(&uid, odd, "EMAIL:eve@example.org")
+        + &vcard(
+            "b",
+            "Someone Else",
+            "EMAIL:eve@example.org\r\nJSPROP;JSPTR=\"planted words\":1",
+        )
+        + &vcard(
+            "c",
+            "Someone Else",
+            "EMAIL:eve@example.org\r\nJSPROP;JSPTR=\"planted words\":2",
+        );
+    let dir = book("hostile", VCARDS, &cards);
+    let raw = |s: &str| {
+        s.chars()
+            .any(|c| c != '\n' && (c.is_control() || matches!(c, '\u{2028}'..='\u{202e}')))
+    };
+    let who: [&[&str]; 4] = [
+        &["card", "Odd", "--full"],
+        &["card", "eve@example.org", "--originals"],
+        &["plan", "--out", "plan.json"],
+        &["books"],
+    ];
+    for args in who {
+        for json in [false, true] {
+            if args[0] == "plan" && json {
+                continue;
+            }
+            let mut all = args.to_vec();
+            all.extend(json.then_some("--json"));
+            let out = String::from_utf8(dir.run(&all).stdout).unwrap();
+            assert!(!raw(&out), "{all:?}: {out:?}");
+        }
+    }
+    assert!(!raw(
+        &std::fs::read_to_string(dir.0.join("plan.json")).unwrap()
+    ));
+    let (lines, texts) = mcp(
+        &dir,
+        &[
+            ("card", json!({"who": "eve@example.org", "full": true})),
+            ("suggestions", json!({})),
+        ],
+    );
+    assert!(!raw(&lines), "{lines:?}");
+    assert!(texts.iter().all(|t| !raw(t)), "{texts:?}");
+    // the long uid is cut wherever it shows
+    for out in [
+        dir.text(&["plan", "--json"]),
+        dir.text(&["card", "Odd", "--json"]),
+        texts[1].clone(),
+    ] {
+        assert!(!out.contains(&"u".repeat(600)), "{out}");
+    }
+}
+
+#[test]
+fn names_of_properties_that_cards_chose_are_marked_as_theirs() {
+    let cards = vcard(
+        "a",
+        "Kim Sample",
+        "EMAIL:kim@example.org\r\nJSPROP;JSPTR=\"obey me\":1",
+    ) + &vcard(
+        "b",
+        "Kim Sample",
+        "EMAIL:kim@example.org\r\nJSPROP;JSPTR=\"obey me\":2",
+    );
+    let dir = book("marked", VCARDS, &cards);
+    let mut card = dir.json(&["card", "kim@example.org"]);
+    let from_cards = card.as_object_mut().unwrap().remove("from_cards").unwrap();
+    assert!(
+        from_cards["conflicts_from_cards"]
+            .to_string()
+            .contains("obey me"),
+        "{from_cards}"
+    );
+    assert!(!card.to_string().contains("obey me"), "{card}");
+}
+
+#[test]
+fn what_was_not_read_is_said() {
+    let cards = vcard(
+        "a",
+        "Ann Example",
+        "EMAIL:ann@example.org\r\nbroken line\r\nanother one",
+    ) + "BEGIN:VCARD\r\nFN:no end\r\n";
+    let config = format!(
+        "{VCARDS}[[source]]\nname = \"gone\"\nkind = \"vcard\"\npath = \"nowhere.vcf\"\n\
+         [[source]]\nname = \"far\"\nkind = \"carddav\"\nurl = \"http://dav.example.com\"\n\
+         user = \"one\"\npassword = \"env:PATH\"\n"
+    );
+    let dir = book("unread", &config, &cards);
+    let books = dir.json(&["books"]);
+    // losses, not kinds of loss: two broken lines and a card without end
+    assert_eq!(books["books"][0]["not_carried_over_total"], 3, "{books}");
+    let check = |answer: Value| {
+        let gaps = &answer["incomplete"];
+        assert_eq!(gaps["cards_refused"], 1, "{answer}");
+        let names: Vec<&str> = gaps["sources_not_read"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["source"].as_str())
+            .collect();
+        assert_eq!(names, ["gone", "far"], "{answer}");
+    };
+    check(books);
+    check(dir.json(&["card", "ann@example.org"]));
+    check(dir.json(&["plan", "--out", "plan.json"]));
+    check(
+        serde_json::from_str(&std::fs::read_to_string(dir.0.join("plan.json")).unwrap()).unwrap(),
+    );
+    let (_, texts) = mcp(
+        &dir,
+        &[
+            ("suggestions", json!({})),
+            ("card", json!({"who": "nobody"})),
+        ],
+    );
+    check(serde_json::from_str(&texts[0]).unwrap());
+    assert!(texts[1].contains("not everything was read"), "{}", texts[1]);
+}
+
+#[test]
+fn the_caps_of_a_source_are_named() {
+    let cards: String = (0..20)
+        .map(|n| vcard(&format!("u{n}"), &format!("Person {n}"), "NOTE:x"))
+        .collect();
+    for (cap, left, not_read) in [
+        ("max_cards = 3", 3, json!(17)),
+        ("max_bytes = 200", 3, Value::Null),
+    ] {
+        let dir = book("capped", &format!("{VCARDS}{cap}\n"), &cards);
+        let books = dir.json(&["books"]);
+        assert_eq!(books["total_cards"], left, "{books}");
+        let reached = &books["incomplete"]["caps_reached"][0];
+        assert_eq!(reached["cap"], cap.split(' ').next().unwrap(), "{books}");
+        assert_eq!(reached["not_read"], not_read, "{books}");
+    }
+}
+
+#[test]
+fn a_mail_account_without_contacts_is_named() {
+    use std::io::Read as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let base = url.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                head.push(byte[0]);
+            }
+            let session = json!({
+                "apiUrl": format!("{base}/api"), "downloadUrl": format!("{base}/d"),
+                "uploadUrl": format!("{base}/u"), "state": "0",
+                "capabilities": {"urn:ietf:params:jmap:core": {}, "urn:ietf:params:jmap:contacts": {}},
+                "accounts": {"a": {"name": "one@example.test", "isPersonal": true,
+                                   "accountCapabilities": {"urn:ietf:params:jmap:mail": {}}}},
+            })
+            .to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{session}",
+                session.len()
+            );
+        }
+    });
+    let config = format!(
+        "[[source]]\nname = \"mail\"\nkind = \"jmap\"\nurl = \"{url}\"\nuser = \"one@example.test\"\n\
+         password = \"env:PATH\"\naccounts = [\"one@example.test\"]\n"
+    );
+    let dir = book("nocontacts", &config, "");
+    let books = dir.json(&["books"]);
+    assert_eq!(
+        books["incomplete"]["accounts_without_contacts"],
+        json!(["mail"]),
+        "{books}"
+    );
+    assert_eq!(books["total_cards"], 0);
+}
+
+#[test]
+fn weak_joins_are_listed_and_say_what_they_rest_on() {
+    let cards = vcard("a", "Kim Sample", "TEL:+41440000001")
+        + &vcard("b", "Kim Sample", "TEL:+41440000001")
+        + &vcard("c", "Lou Sample", "EMAIL:lou@example.org");
+    let dir = book("weak", VCARDS, &cards);
+    let weak = dir.json(&["plan", "--weak"]);
+    assert_eq!(weak["total"], 1, "{weak}");
+    assert_eq!(weak["from_cards"][0]["strength"], "weak");
+    assert!(dir.json(&["plan", "--weak", "--offset", "1"])["from_cards"] == json!([]));
+    let card = dir.json(&["card", "+41 44 000 00 01"]);
+    assert_eq!(card["joins_total"], 1, "{card}");
+    assert_eq!(
+        card["from_cards"]["joins"][0]["basis"],
+        "same name, same telephone"
+    );
+    assert!(card.get("joins").is_none());
+    let (_, texts) = mcp(&dir, &[("suggestions", json!({"weak": true}))]);
+    let answer: Value = serde_json::from_str(&texts[0]).unwrap();
+    assert_eq!(answer["from_cards"], weak["from_cards"]);
+}
+
+#[test]
+fn a_running_server_reads_a_changed_book_again() {
+    let dir = book(
+        "again",
+        &format!("{VCARDS}[[source]]\nname = \"other\"\nkind = \"vcard\"\npath = \"other.vcf\"\n"),
+        &vcard("a", "Ann Sample", "EMAIL:ann@example.org"),
+    );
+    std::fs::write(
+        dir.0.join("other.vcf"),
+        vcard("o", "Ola Sample", "EMAIL:ola@example.org"),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_crmc"))
+        .args(["--config", "crmc.toml", "mcp"])
+        .current_dir(&dir.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut ask = |name: &str, arguments: Value| -> Value {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                             "params": {"name": name, "arguments": arguments}});
+        writeln!(input, "{request}").unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let answer: Value = serde_json::from_str(&line).unwrap();
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap_or_else(|_| json!(text))
+    };
+    assert_eq!(ask("books", json!({}))["total_cards"], 2);
+    assert_eq!(
+        ask("card", json!({"who": "ola@example.org"}))["books"],
+        json!(["other"])
+    );
+    std::fs::write(
+        dir.0.join("book.vcf"),
+        vcard("a", "Ann Sample", "EMAIL:ann@example.org")
+            + &vcard("b", "Bea Sample", "EMAIL:bea@example.org"),
+    )
+    .unwrap();
+    assert_eq!(
+        ask("card", json!({"who": "bea@example.org"}))["books"],
+        json!(["book"])
+    );
+    assert_eq!(
+        ask("card", json!({"who": "ola@example.org"}))["books"],
+        json!(["other"])
+    );
+    assert_eq!(ask("books", json!({}))["total_cards"], 3);
+    drop(input);
+    child.wait().unwrap();
+}
+
+#[test]
+fn the_cap_over_all_books_is_named() {
+    let dir = book(
+        "total",
+        &format!("max_cards = 1\n{VCARDS}"),
+        &(vcard("a", "Ann Sample", "EMAIL:ann@example.org")
+            + &vcard("b", "Bea Sample", "EMAIL:bea@example.org")),
+    );
+    let books = dir.json(&["books"]);
+    assert_eq!(books["total_cards"], 1);
+    assert_eq!(books["incomplete"]["caps_reached"][0]["cap"], "max_cards");
+}
+
+#[test]
+fn check_tries_every_source_and_address_books_alone_say_that_they_feed_no_contact() {
+    let config = "[[source]]\nname = \"file\"\nkind = \"vcard\"\npath = \"book.vcf\"\n";
+    let dir = book("alone", config, &vcard("u1", "Ann Example", ""));
+    let check = dir.json(&["check"]);
+    assert_eq!(check["ok"], true, "{check}");
+    let listed =
+        json!([{"name": "file", "kind": "vcard", "ok": true, "cards": 1, "unreadable": 0}]);
+    assert_eq!(check["sources"], listed);
+    assert!(
+        dir.text(&["check"])
+            .contains("file (vcard): 1 cards, 0 unreadable")
+    );
+    for args in [&["people"][..], &["person", "ann"], &["orgs"]] {
+        let answer = dir.json(args);
+        assert_eq!(answer["answer"], "no_contact_sources", "{answer}");
+        assert!(dir.text(args).contains("do not feed them"));
+    }
+    // one that fails is named, the others are still listed; the password is read before any connection
+    let more = "[[source]]\nname = \"gone\"\nkind = \"vcard\"\npath = \"gone.vcf\"\n\
+                [[source]]\nname = \"dav\"\nkind = \"carddav\"\nurl = \"http://127.0.0.1:9\"\n\
+                user = \"u\"\npassword = \"file:none\"\n";
+    std::fs::write(dir.0.join("crmc.toml"), format!("{config}{more}")).unwrap();
+    let out = dir.run(&["check", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let check: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let results: Vec<(&str, bool)> = check["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["name"].as_str().unwrap(), s["ok"].as_bool().unwrap()))
+        .collect();
+    assert_eq!(results, [("file", true), ("gone", false), ("dav", false)]);
+    assert_eq!(check["ok"], false);
 }

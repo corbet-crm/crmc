@@ -6,6 +6,77 @@
 use serde_json::Value;
 use std::fmt::Write as _;
 
+/// The longest text of any answer. Card answers cut shorter themselves.
+pub const LONGEST: usize = 4096;
+
+/// Characters that could steer a terminal or turn text around: C0, C1, DEL, bidi marks, line separators.
+fn hostile(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Text with every such character written out, cut at `max` characters.
+pub fn plain(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    for (at, c) in text.chars().enumerate() {
+        if at == max {
+            out.push_str(" [cut]");
+            break;
+        }
+        if hostile(c) {
+            let _ = write!(out, "\\u{:04x}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Serialised JSON with what serde leaves raw (DEL, C1, bidi, line separators) written as `\uXXXX`: the same
+/// values, nothing raw. Line feeds between members stay.
+pub fn json(serialised: &str) -> String {
+    let mut out = String::with_capacity(serialised.len());
+    for c in serialised.chars() {
+        if c != '\n' && hostile(c) {
+            let _ = write!(out, "\\u{:04x}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Cuts every text and key longer than `max` characters.
+pub fn cut(value: &mut Value, max: usize) {
+    let short = |s: &str| {
+        s.char_indices()
+            .nth(max)
+            .map(|(end, _)| format!("{} [cut]", &s[..end]))
+    };
+    match value {
+        Value::String(s) => {
+            // a text that was cut before stays as it is
+            if (!s.ends_with(" [cut]") || s.chars().count() > max + 6)
+                && let Some(cut) = short(s)
+            {
+                *s = cut;
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(|v| cut(v, max)),
+        Value::Object(o) => {
+            if o.keys().any(|k| short(k).is_some()) {
+                let old = std::mem::take(o);
+                for (n, (key, value)) in old.into_iter().enumerate() {
+                    let key = short(&key).map_or(key, |k| format!("{k} {n}"));
+                    o.insert(key, value);
+                }
+            }
+            o.values_mut().for_each(|v| cut(v, max));
+        }
+        _ => {}
+    }
+}
+
 /// The text of a JSON value: empty for null, nothing that could steer a terminal.
 fn text(v: &Value) -> String {
     let raw = match v {
@@ -13,19 +84,7 @@ fn text(v: &Value) -> String {
         Value::String(s) => s.clone(),
         other => other.to_string(),
     };
-    raw.chars()
-        .map(|c| {
-            if c.is_control() || is_direction_mark(c) {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
-fn is_direction_mark(c: char) -> bool {
-    matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    plain(&raw, LONGEST)
 }
 
 fn list(v: &Value) -> impl Iterator<Item = &Value> {
@@ -175,7 +234,10 @@ fn check(v: &Value) -> String {
     let mut out = String::new();
     for s in list(&v["sources"]) {
         let _ = write!(out, "{} ({}): ", text(&s["name"]), text(&s["kind"]));
-        if s["ok"] == true {
+        if s["ok"] == true && s["messages"].is_null() {
+            let (cards, unreadable) = (text(&s["cards"]), text(&s["unreadable"]));
+            let _ = writeln!(out, "{cards} cards, {unreadable} unreadable");
+        } else if s["ok"] == true {
             let _ = writeln!(
                 out,
                 "{} messages ({} sent), {} events, {} cards",
@@ -212,6 +274,23 @@ fn check(v: &Value) -> String {
 }
 
 pub fn render(answer: &Value) -> String {
+    let mut out = body(answer);
+    if let Some(total) = answer["floating_read_as_utc_total"].as_u64() {
+        let _ = writeln!(
+            out,
+            "meetings without a zone, read as UTC because no `zone` is configured: {total}"
+        );
+    }
+    if let Some(total) = answer["not_placed_total"].as_u64() {
+        let _ = writeln!(out, "events without a usable time, not counted: {total}");
+        for e in list(&answer["from_events"]["not_placed"]) {
+            let _ = writeln!(out, "  {}: {}", text(&e["why"]), text(&e["title"]));
+        }
+    }
+    out
+}
+
+fn body(answer: &Value) -> String {
     match answer["answer"].as_str() {
         Some("people") => people(&answer["people"]),
         Some("left_out") => table(
@@ -236,6 +315,11 @@ pub fn render(answer: &Value) -> String {
                 .collect(),
         ),
         Some("check") => check(answer),
-        _ => String::new(),
+        Some("no_contact_sources") => format!(
+            "{}
+",
+            text(&answer["note"])
+        ),
+        _ => format!("{}\n", json(&format!("{answer:#}"))),
     }
 }

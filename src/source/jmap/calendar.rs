@@ -1,17 +1,34 @@
 // SPDX-FileCopyrightText: 2026 Julian Y. Richard Corbet
 // SPDX-License-Identifier: LGPL-3.0-only WITH LGPL-3.0-linking-exception
 
-//! Calendar events of a server, with every past occurrence of the recurring ones.
+//! Calendar events of a server, with every past occurrence of the recurring ones. The stored events are
+//! read and recurrence is expanded here, by the family's library (`calz`): a server leaves out a long series
+//! without saying so, and reads a time without a zone as UTC.
 
 use super::{CHUNK, Calendar, Jmap, all_ids, failed, state_of};
 use crate::error::{Result, error};
-use cmll::{AccountId, Call, Client, Value, capability};
-use crml::{Event, Mailbox, Participant, time};
-use serde_json::json;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use calz::jiff::Timestamp;
+use calz::jiff::tz::TimeZone;
+use cmll::{AccountId, Client, Value};
+use crml::{Event, Mailbox, Participant};
 
-/// A server expands recurring events over a limited span only; 52 weeks is within it.
-const WINDOW: i64 = 364 * 86_400;
+/// Recurring events are expanded this far past now, so that a server that keeps running need not read the
+/// calendar again for every question.
+const AHEAD: i64 = 364 * 86_400;
+/// The first and last moment looked at (years 5 and 9000).
+const FIRST: i64 = -62_000_000_000;
+const LAST: i64 = 221_800_000_000;
+
+/// An event that cannot be given a time: it is named, never left out in silence.
+#[derive(Clone, Debug)]
+pub struct Unplaced {
+    /// The source's id of it, as in the pointers.
+    pub pointer: String,
+    /// Our words.
+    pub why: &'static str,
+    /// The event's own title.
+    pub title: String,
+}
 
 impl Jmap {
     pub(super) fn calendar(
@@ -20,71 +37,87 @@ impl Jmap {
         account: &AccountId,
         now: i64,
     ) -> Result<Calendar> {
-        const PROPERTIES: [&str; 6] = [
+        const PROPERTIES: [&str; 14] = [
             "id",
             "uid",
-            "utcStart",
+            "title",
             "status",
             "participants",
             "organizerCalendarAddress",
+            "start",
+            "timeZone",
+            "duration",
+            "showWithoutTime",
+            "recurrenceRule",
+            "recurrenceRules",
+            "recurrenceOverrides",
+            "recurrenceId",
         ];
-        // asked apart: the server refuses the overrides together with `utcStart`
-        const RULES: [&str; 3] = ["id", "recurrenceRule", "recurrenceOverrides"];
         let state = state_of(client, account, "CalendarEvent")?;
         let ids = all_ids(client, account, "CalendarEvent")?;
+        let until = now + AHEAD;
+        let at =
+            |second: i64| Timestamp::from_second(second.clamp(FIRST, LAST)).unwrap_or_default();
+        let floating = self
+            .zone
+            .as_deref()
+            .and_then(calz::zone)
+            .unwrap_or(TimeZone::UTC);
         let mut events = Vec::new();
-        let mut recurring: HashMap<String, i64> = HashMap::new();
+        let mut unplaced = Vec::new();
+        let mut as_utc = Vec::new();
         for chunk in ids.chunks(CHUNK) {
             let got = client
                 .get(account, "CalendarEvent", chunk, &PROPERTIES)
                 .map_err(failed)?;
-            let rules = client
-                .get(account, "CalendarEvent", chunk, &RULES)
-                .map_err(failed)?;
-            let repeating: HashSet<&str> = rules
-                .list
-                .iter()
-                .filter(|e| RULES[1..].iter().any(|k| !e[*k].is_null()))
-                .filter_map(|e| e["id"].as_str())
-                .collect();
-            for event in &got.list {
-                let repeats = event["id"]
-                    .as_str()
-                    .is_some_and(|id| repeating.contains(id));
-                let start = event["utcStart"].as_str().and_then(time::parse);
-                match (repeats, start, event["id"].as_str()) {
-                    (true, Some(start), Some(id)) => {
-                        recurring.insert(id.to_owned(), start);
-                    }
-                    _ => events.push(self.event(account, event)?),
+            for stored in &got.list {
+                let (Some(id), Some(members)) = (stored["id"].as_str(), stored.as_object()) else {
+                    return error("an event came without an id");
+                };
+                let repeats = ["recurrenceRule", "recurrenceRules", "recurrenceOverrides"]
+                    .iter()
+                    .any(|k| !stored[*k].is_null());
+                // a single event counts whenever it is; a series has no end of its own
+                let to = if repeats { until } else { LAST };
+                let expanded = calz::expand(members, (at(FIRST), at(to)), &floating);
+                if let Some(why) = expanded.unplaced {
+                    unplaced.push(Unplaced {
+                        pointer: self.pointer("event", account, id, None).id,
+                        why: why.what(),
+                        title: stored["title"].as_str().unwrap_or_default().to_owned(),
+                    });
                 }
-            }
-        }
-        // every past occurrence of the recurring ones, window by window
-        let mut until = i64::MAX;
-        if let Some(mut from) = recurring.values().map(|start| (*start).max(0)).min() {
-            let mut instances: BTreeSet<String> = BTreeSet::new();
-            while from <= now {
-                until = from + WINDOW;
-                instances.extend(self.expanded(client, account, from, until)?);
-                from = until;
-            }
-            // a series that only starts later is looked at again from its start
-            until = if until == i64::MAX { from } else { until };
-            let instances: Vec<String> = instances.into_iter().collect();
-            let mut properties = PROPERTIES.to_vec();
-            properties.push("baseEventId");
-            for chunk in instances.chunks(CHUNK) {
-                let got = client
-                    .get(account, "CalendarEvent", chunk, &properties)
-                    .map_err(failed)?;
-                for event in &got.list {
-                    if event["baseEventId"]
-                        .as_str()
-                        .is_some_and(|b| recurring.contains_key(b))
+                for one in expanded.occurrences {
+                    let member = |name: &str| {
+                        one.event
+                            .get(name)
+                            .map_or(Value::Null, std::borrow::Cow::into_owned)
+                    };
+                    // every occurrence is a thing of its own, found again by the series' id
+                    let own = match &one.recurrence_id {
+                        Some(at) => format!("{id}/{at}"),
+                        None => id.to_owned(),
+                    };
+                    let pointer = self.pointer("event", account, &own, stored["uid"].as_str());
+                    // a date without a time is that date in every zone
+                    let start = if one.all_day {
+                        let zone = one.zone.as_deref().and_then(calz::zone);
+                        let zone = zone.unwrap_or_else(|| floating.clone());
+                        let date = one.start.to_zoned_datetime(zone).date();
+                        date.to_zoned_datetime(TimeZone::UTC)
+                            .map_or(one.start, |midnight| midnight.timestamp())
+                    } else {
+                        one.start
+                    };
+                    let event = event(pointer, start.as_second(), member);
+                    if self.zone.is_none()
+                        && one.floating()
+                        && !one.all_day
+                        && !event.participants.is_empty()
                     {
-                        events.push(self.event(account, event)?);
+                        as_utc.push(start.as_second());
                     }
+                    events.push(event);
                 }
             }
         }
@@ -92,125 +125,75 @@ impl Jmap {
             state,
             until,
             events,
+            unplaced,
+            as_utc,
         })
     }
+}
 
-    fn expanded(
-        &self,
-        client: &Client,
-        account: &AccountId,
-        from: i64,
-        until: i64,
-    ) -> Result<Vec<String>> {
-        let local = |t: i64| {
-            let s = t.rem_euclid(86_400);
-            format!(
-                "{}T{:02}:{:02}:{:02}",
-                time::day(t),
-                s / 3600,
-                s / 60 % 60,
-                s % 60
-            )
-        };
-        let mut all: Vec<String> = Vec::new();
-        let mut seen = HashSet::new();
-        loop {
-            let call = Call::new(
-                "CalendarEvent/query",
-                json!({"accountId": account.as_str(), "expandRecurrences": true, "position": all.len(),
-                       "filter": {"after": local(from), "before": local(until)}}),
-                "0",
-            );
-            let mut answers = client
-                .call(&[capability::CORE, capability::CALENDARS], &[call])
-                .map_err(failed)?;
-            let answer = answers.swap_remove(0).into_result().map_err(failed)?;
-            let Some(ids) = answer["ids"].as_array() else {
-                return error("the calendar answered a query without ids");
-            };
-            let before = all.len();
-            all.extend(
-                ids.iter()
-                    .filter_map(Value::as_str)
-                    .filter(|id| seen.insert((*id).to_owned()))
-                    .map(str::to_owned),
-            );
-            if all.len() == before {
-                return Ok(all);
-            }
-        }
-    }
-
-    fn event(&self, account: &AccountId, event: &Value) -> Result<Event> {
-        let Some(id) = event["id"].as_str() else {
-            return error("an event came without an id");
-        };
-        let mail = |v: &Value| -> Option<String> {
-            let v = v.as_str()?;
-            let at = v.get(..7).filter(|p| p.eq_ignore_ascii_case("mailto:"));
-            at.map(|_| v[7..].to_owned())
-        };
-        let organizer = mail(&event["organizerCalendarAddress"]);
-        let mut participants: Vec<Participant> = event["participants"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            // rooms, things and groups are no people
-            .filter(|(_, p)| {
-                !["location", "resource", "group"]
-                    .iter()
-                    .any(|kind| p["kind"] == *kind)
-            })
-            .filter_map(|(_, p)| {
-                let address = mail(&p["calendarAddress"])
-                    .or_else(|| mail(&p["sendTo"]["imip"]))
-                    .or_else(|| p["email"].as_str().map(str::to_owned))?;
-                let address_of = address.clone();
-                Some(Participant {
-                    mailbox: Mailbox {
-                        name: p["name"].as_str().map(str::to_owned),
-                        address,
-                    },
-                    declined: p["participationStatus"] == "declined",
-                    // the organiser has no invitation to answer
-                    unanswered: p["roles"]["owner"] != true
-                        && !organizer
-                            .as_deref()
-                            .is_some_and(|o| o.eq_ignore_ascii_case(&address_of))
-                        && p["participationStatus"]
-                            .as_str()
-                            .map_or(organizer.is_some(), |s| s != "accepted" && s != "tentative"),
-                })
-            })
-            .collect();
-        // not when the organiser is a room or a group among the participants
-        let named_apart = |address: &str| {
-            event["participants"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .any(|(_, p)| {
-                    mail(&p["calendarAddress"]).is_some_and(|a| a.eq_ignore_ascii_case(address))
-                })
-        };
-        if let Some(address) = organizer
-            && !named_apart(&address)
-            && !participants.is_empty()
-        {
-            participants.push(Participant {
+fn event(pointer: crml::Pointer, start: i64, member: impl Fn(&str) -> Value) -> Event {
+    let mail = |v: &Value| -> Option<String> {
+        let v = v.as_str()?;
+        let at = v.get(..7).filter(|p| p.eq_ignore_ascii_case("mailto:"));
+        at.map(|_| v[7..].to_owned())
+    };
+    let organizer = mail(&member("organizerCalendarAddress"));
+    let all = member("participants");
+    let mut participants: Vec<Participant> = all
+        .as_object()
+        .into_iter()
+        .flatten()
+        // rooms, things and groups are no people
+        .filter(|(_, p)| {
+            !["location", "resource", "group"]
+                .iter()
+                .any(|kind| p["kind"] == *kind)
+        })
+        .filter_map(|(_, p)| {
+            let address = mail(&p["calendarAddress"])
+                .or_else(|| mail(&p["sendTo"]["imip"]))
+                .or_else(|| p["email"].as_str().map(str::to_owned))?;
+            let address_of = address.clone();
+            Some(Participant {
                 mailbox: Mailbox {
-                    name: None,
+                    name: p["name"].as_str().map(str::to_owned),
                     address,
                 },
-                declined: false,
-                unanswered: false,
-            });
-        }
-        Ok(Event {
-            pointer: self.pointer("event", account, id, event["uid"].as_str()),
-            start: event["utcStart"].as_str().and_then(time::parse),
-            participants,
-            cancelled: event["status"] == "cancelled",
+                declined: p["participationStatus"] == "declined",
+                // the organiser has no invitation to answer
+                unanswered: p["roles"]["owner"] != true
+                    && !organizer
+                        .as_deref()
+                        .is_some_and(|o| o.eq_ignore_ascii_case(&address_of))
+                    && p["participationStatus"]
+                        .as_str()
+                        .map_or(organizer.is_some(), |s| s != "accepted" && s != "tentative"),
+            })
         })
+        .collect();
+    // not when the organiser is a room or a group among the participants
+    let named_apart = |address: &str| {
+        all.as_object().into_iter().flatten().any(|(_, p)| {
+            mail(&p["calendarAddress"]).is_some_and(|a| a.eq_ignore_ascii_case(address))
+        })
+    };
+    if let Some(address) = organizer
+        && !named_apart(&address)
+        && !participants.is_empty()
+    {
+        participants.push(Participant {
+            mailbox: Mailbox {
+                name: None,
+                address,
+            },
+            declined: false,
+            unanswered: false,
+        });
+    }
+    Event {
+        pointer,
+        start: Some(start),
+        participants,
+        cancelled: member("status") == "cancelled",
     }
 }
