@@ -94,7 +94,10 @@ fn people_and_their_filters() {
     assert_eq!((&ann["sent"], &ann["received"]), (&json!(1), &json!(1)));
     assert_eq!(
         (&ann["first"], &ann["last"]),
-        (&json!("2024-02-01"), &json!("2024-02-03"))
+        (
+            &json!("2024-02-01T00:00+00:00"),
+            &json!("2024-02-03T00:00+00:00")
+        )
     );
     assert_eq!(ann["organisation"], "example.com");
     assert_eq!(
@@ -335,6 +338,7 @@ fn mcp_answers_the_same_questions() {
             "duplicates",
             "books",
             "card",
+            "cards",
             "suggestions",
             "check"
         ]

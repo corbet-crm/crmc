@@ -13,8 +13,9 @@ mod mcp;
 mod signin;
 mod source;
 mod text;
+mod when;
 
-use answer::{Crm, PeopleQuery};
+use answer::{Crm, OrgQuery, PageArgs, PeopleQuery, PersonQuery};
 use clap::{Parser, Subcommand};
 use error::{Error, Result};
 use std::io::Write as _;
@@ -45,26 +46,21 @@ struct Cli {
 enum Command {
     /// The people, with first and last contact.
     People(PeopleQuery),
-    /// Everything about one person, with the timeline.
-    Person {
-        /// An address, or part of a name or address.
-        who: String,
-        /// Read the subjects at the source.
-        #[arg(long)]
-        subjects: bool,
-    },
+    /// One person: tallies and a page of the timeline.
+    Person(PersonQuery),
     /// Organisations with their people.
-    Orgs,
+    Orgs(OrgQuery),
     /// Addresses that may be one person.
-    Duplicates,
+    Duplicates(PageArgs),
     /// Try every configured source.
     Check,
     /// The address books of the configuration.
     Books,
     /// One person of the proposed book made from all books.
     Card {
-        /// An id, a mail address, a telephone number, or words of the card.
-        who: String,
+        /// An id, a mail address, a telephone number, or words of the card; several mean any of them.
+        #[arg(required = true)]
+        who: Vec<String>,
         /// Longer texts, every field with its source, and the source cards.
         #[arg(long)]
         full: bool,
@@ -74,6 +70,19 @@ enum Command {
         /// Go on with the originals from this character.
         #[arg(long, default_value_t = 0, requires = "originals")]
         from: usize,
+        #[command(flatten)]
+        page: PageArgs,
+    },
+    /// Birthdays and other dates of the address books that are coming up.
+    Cards {
+        /// Only cards that hold these words.
+        #[arg(long)]
+        find: Option<String>,
+        /// How far ahead: 14d, 8w, 3m, 1y.
+        #[arg(long, default_value = "14d")]
+        upcoming: String,
+        #[command(flatten)]
+        page: PageArgs,
     },
     /// Join the address books into a proposed one. Writes to no server.
     Plan {
@@ -135,9 +144,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
     let mut crm = Crm::new(config, now)?;
     let mut answer = match cli.command {
         Command::People(q) => crm.people(&q)?,
-        Command::Person { who, subjects } => crm.person(&who, subjects)?,
-        Command::Orgs => crm.orgs()?,
-        Command::Duplicates => crm.duplicates()?,
+        Command::Person(q) => crm.person(&q)?,
+        Command::Orgs(q) => crm.orgs(&q)?,
+        Command::Duplicates(page) => crm.duplicates(page)?,
         Command::Check => crm.check(),
         Command::Books => crm.shelf.books(&crm.config)?,
         Command::Card {
@@ -145,9 +154,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
             full,
             originals,
             from,
+            page,
         } => crm
             .shelf
-            .card(&crm.config, &who, full, originals.then_some(from))?,
+            .card(&crm.config, &who, full, originals.then_some(from), page)?,
+        Command::Cards {
+            find,
+            upcoming,
+            page,
+        } => crm.cards(find.as_deref(), &upcoming, page)?,
         Command::Plan {
             out,
             weak,

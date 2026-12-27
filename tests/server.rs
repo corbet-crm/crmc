@@ -531,12 +531,18 @@ fn a_server_is_read_and_left_as_it_was() {
         "{ann}"
     );
     assert_eq!(ann["organisation_name"], "Example Roofing");
-    assert_eq!(ann["last"], "2025-05-05");
+    assert!(ann["last"].as_str().unwrap().starts_with("2025-05-05T"));
     // 120 weeks from March 2024, of which those up to the day asked about
     let bo = &people["people"][1];
-    assert_eq!(bo["first"], "2024-03-04", "{bo}");
+    assert!(
+        bo["first"].as_str().unwrap().starts_with("2024-03-04T"),
+        "{bo}"
+    );
     assert_eq!(bo["meetings"], 117, "{bo}");
-    assert_eq!(bo["last"], "2026-05-25", "{bo}");
+    assert!(
+        bo["last"].as_str().unwrap().starts_with("2026-05-25T"),
+        "{bo}"
+    );
 
     let person = run(&["person", "Ann Example", "--subjects"]);
     let subjects: Vec<&str> = person["person"]["timeline"]
@@ -935,11 +941,20 @@ fn series_are_expanded_here_and_floating_times_read_in_the_zone() {
 
     let old = server.run(&["person", "old@example.net"]);
     let person = &old["person"];
-    assert_eq!(person["first"], "1990-01-01", "{person}");
-    assert_eq!(person["last"], "2026-05-31");
+    assert!(
+        person["first"].as_str().unwrap().starts_with("1990-01-01T"),
+        "{person}"
+    );
+    assert!(person["last"].as_str().unwrap().starts_with("2026-05-31T"));
     assert_eq!(person["meetings"], 13_300);
     let far = server.run(&["person", "far@example.net", "--subjects"]);
-    assert_eq!(far["person"]["last"], "2025-02-28", "{far}");
+    assert!(
+        far["person"]["last"]
+            .as_str()
+            .unwrap()
+            .starts_with("2025-02-28T"),
+        "{far}"
+    );
     assert_eq!(far["person"]["timeline"][0]["subject"], "floating");
     // what cannot be placed is counted and named
     assert_eq!(far["not_placed_total"], 1, "{far}");

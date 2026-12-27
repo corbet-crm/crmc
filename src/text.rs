@@ -167,6 +167,16 @@ fn people(v: &Value) -> String {
     )
 }
 
+/// `cml SOURCE ID` or `cal UID [RECURRENCE]`: what the other tools take.
+fn opened(open: &Value) -> String {
+    ["family", "source", "uid", "id", "recurrence_id"]
+        .iter()
+        .map(|k| text(&open[*k]))
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn person(p: &Value) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "name:         {}", text(&p["name"]));
@@ -182,6 +192,37 @@ fn person(p: &Value) -> String {
         text(&p["received"]),
         text(&p["meetings"]),
         quiet(&p["quiet_days"]),
+    );
+    let _ = writeln!(
+        out,
+        "last sent {}, last received {}, last met {}, next meeting {}",
+        text(&p["last_sent"]),
+        text(&p["last_received"]),
+        text(&p["last_met"]),
+        text(&p["next_met"]),
+    );
+    out.push('\n');
+    let columns = [
+        "year",
+        "sent",
+        "received",
+        "meetings",
+        "median_reply_days_mine",
+        "median_reply_days_theirs",
+    ];
+    let years = list(&p["by_year"])
+        .map(|y| columns.iter().map(|k| text(&y[*k])).collect())
+        .collect();
+    out += &table(
+        &[
+            "year",
+            "sent",
+            "recv",
+            "met",
+            "my reply (days)",
+            "their reply (days)",
+        ],
+        years,
     );
     out.push('\n');
     let addresses = list(&p["addresses"])
@@ -200,12 +241,12 @@ fn person(p: &Value) -> String {
                 text(&i["date"]),
                 text(&i["kind"]),
                 text(&i["direction"]),
-                format!("{}:{}", text(&i["source"]), text(&i["id"])),
+                opened(&i["open"]),
                 text(&i["subject"]),
             ]
         })
         .collect();
-    out + &table(&["date", "kind", "direction", "where", "subject"], timeline)
+    out + &table(&["date", "kind", "direction", "open", "subject"], timeline)
 }
 
 fn orgs(v: &Value) -> String {
@@ -213,7 +254,7 @@ fn orgs(v: &Value) -> String {
     for o in list(v) {
         let name = text(&o["name"]);
         let domain = text(&o["domain"]);
-        let _ = match name.is_empty() {
+        let _ = match name == domain {
             true => writeln!(out, "{domain}"),
             false => writeln!(out, "{name} ({domain})"),
         };
@@ -225,6 +266,10 @@ fn orgs(v: &Value) -> String {
                 text(&p["address"]),
                 text(&p["last"])
             );
+        }
+        let more = o["people_total"].as_u64().unwrap_or(0) - list(&o["people"]).count() as u64;
+        if more > 0 {
+            let _ = writeln!(out, "  and {more} more (crmc people --org {domain})");
         }
     }
     out
@@ -275,6 +320,13 @@ fn check(v: &Value) -> String {
 
 pub fn render(answer: &Value) -> String {
     let mut out = body(answer);
+    if let Some(next) = answer["next_offset"].as_u64() {
+        let _ = writeln!(
+            out,
+            "of {} in all; --offset {next} goes on",
+            text(&answer["total"])
+        );
+    }
     if let Some(total) = answer["floating_read_as_utc_total"].as_u64() {
         let _ = writeln!(
             out,
@@ -315,6 +367,22 @@ fn body(answer: &Value) -> String {
                 .collect(),
         ),
         Some("check") => check(answer),
+        Some("anniversaries") => table(
+            &["date", "kind", "years", "name", "card"],
+            list(&answer["from_cards"])
+                .flat_map(|c| {
+                    list(&c["anniversaries"]).map(move |a| {
+                        vec![
+                            text(&a["next"]),
+                            text(&a["kind"]),
+                            text(&a["years"]),
+                            text(&c["name"]),
+                            text(&c["card_id"]),
+                        ]
+                    })
+                })
+                .collect(),
+        ),
         Some("no_contact_sources") => format!(
             "{}
 ",

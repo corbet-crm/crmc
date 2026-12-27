@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- `person` (MCP too) is bounded: 20 timeline entries a page, with `limit`, `offset`, `after`, `before`, `kind`; last sent, received and met, the next meeting and tallies by year. WHO may be a list, a domain, a card id or words in any order.
+- `people`: `first_after`, `last_before`, `after`, `before`, `include`, more `sort`s, paging (50 by default). `orgs`: `find`, `quiet`, paging. `duplicates`, `--left-out` and card candidates are paged.
+- New `cards`: coming birthdays and other dates.
+- Times are given to the minute with their offset in the configured `zone`, no longer as UTC days.
+- `open` on timeline entries and unplaced events names the thing for `cmlc` and `calc`.
+- Errors and tool descriptions say what to do next; the MCP server sends instructions.
+
 ## 0.1.0
 
 - First version: people, person, orgs, duplicates, check and mcp; the inventory and jmap sources.

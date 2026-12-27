@@ -6,7 +6,7 @@
 
 mod calendar;
 
-pub use calendar::Unplaced;
+pub use calendar::{Marks, Unplaced};
 
 use crate::error::{Error, Result, error};
 use crate::signin::Access;
@@ -70,6 +70,7 @@ struct Calendar {
     unplaced: Vec<Unplaced>,
     /// Starts of the meetings without a zone, when none is configured.
     as_utc: Vec<i64>,
+    marks: Marks,
 }
 
 struct Cards {
@@ -203,6 +204,13 @@ impl Jmap {
         accounts
             .filter_map(|a| a.calendar.as_ref())
             .flat_map(|c| &c.unplaced)
+    }
+
+    pub fn marks(&self) -> impl Iterator<Item = &Marks> {
+        let accounts = self.live.iter().flat_map(|l| &l.accounts);
+        accounts
+            .filter_map(|a| a.calendar.as_ref())
+            .map(|c| &c.marks)
     }
 
     /// The meetings up to `now` of the last read whose time had no zone and was read as UTC.

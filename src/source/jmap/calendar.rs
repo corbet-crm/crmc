@@ -11,6 +11,7 @@ use calz::jiff::Timestamp;
 use calz::jiff::tz::TimeZone;
 use cmll::{AccountId, Client, Value};
 use crml::{Event, Mailbox, Participant};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Recurring events are expanded this far past now, so that a server that keeps running need not read the
 /// calendar again for every question.
@@ -18,6 +19,14 @@ const AHEAD: i64 = 364 * 86_400;
 /// The first and last moment looked at (years 5 and 9000).
 const FIRST: i64 = -62_000_000_000;
 const LAST: i64 = 221_800_000_000;
+
+/// What the pointer of an event does not say, by that pointer's id.
+#[derive(Default)]
+pub struct Marks {
+    pub all_day: BTreeSet<String>,
+    /// The recurrence id of an occurrence stored on its own.
+    pub lone: BTreeMap<String, String>,
+}
 
 /// An event that cannot be given a time: it is named, never left out in silence.
 #[derive(Clone, Debug)]
@@ -28,6 +37,7 @@ pub struct Unplaced {
     pub why: &'static str,
     /// The event's own title.
     pub title: String,
+    pub uid: Option<String>,
 }
 
 impl Jmap {
@@ -66,6 +76,7 @@ impl Jmap {
         let mut events = Vec::new();
         let mut unplaced = Vec::new();
         let mut as_utc = Vec::new();
+        let mut marks = Marks::default();
         for chunk in ids.chunks(CHUNK) {
             let got = client
                 .get(account, "CalendarEvent", chunk, &PROPERTIES)
@@ -85,6 +96,7 @@ impl Jmap {
                         pointer: self.pointer("event", account, id, None).id,
                         why: why.what(),
                         title: stored["title"].as_str().unwrap_or_default().to_owned(),
+                        uid: stored["uid"].as_str().map(str::to_owned),
                     });
                 }
                 for one in expanded.occurrences {
@@ -99,6 +111,15 @@ impl Jmap {
                         None => id.to_owned(),
                     };
                     let pointer = self.pointer("event", account, &own, stored["uid"].as_str());
+                    if one.all_day {
+                        marks.all_day.insert(pointer.id.clone());
+                    }
+                    // an occurrence stored on its own, without its series, names which one it is
+                    if one.recurrence_id.is_none()
+                        && let Some(at) = stored["recurrenceId"].as_str()
+                    {
+                        marks.lone.insert(pointer.id.clone(), at.to_owned());
+                    }
                     // a date without a time is that date in every zone
                     let start = if one.all_day {
                         let zone = one.zone.as_deref().and_then(calz::zone);
@@ -127,6 +148,7 @@ impl Jmap {
             events,
             unplaced,
             as_utc,
+            marks,
         })
     }
 }

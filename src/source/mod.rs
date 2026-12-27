@@ -6,7 +6,7 @@
 mod inventory;
 mod jmap;
 
-pub use jmap::{Unplaced, secret};
+pub use jmap::{Marks, Unplaced, secret};
 
 use crate::config::SourceConfig;
 use crate::error::{Error, Result};
@@ -82,6 +82,14 @@ impl Source {
         match self {
             Source::Inventory { .. } => Vec::new(),
             Source::Jmap(server, _) => server.unplaced().collect(),
+        }
+    }
+
+    /// What the events of the last read are beyond their pointers.
+    pub fn marks(&self) -> Vec<&Marks> {
+        match self {
+            Source::Inventory { .. } => Vec::new(),
+            Source::Jmap(server, _) => server.marks().collect(),
         }
     }
 

@@ -6,9 +6,10 @@
 use crate::config::{Config, SourceConfig};
 use crate::error::{Error, Result};
 use crate::source::Source;
-use crml::{Book, Direction, Input, Kind, LeftOut, Person, Reason, Rules, time};
+use crate::when::Clock;
+use crml::{Book, Direction, Input, Interaction, Kind, LeftOut, Message, Person, Reason, Rules};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 
 /// The version of the JSON shapes. It changes when a field changes its meaning or goes away.
@@ -20,12 +21,72 @@ const UNPLACED_NAMED: usize = 20;
 const NO_CONTACTS: &str = "people, person, orgs and duplicates come from mail and calendar (source kinds jmap and \
 inventory); vcard and carddav address books do not feed them. Use books, card or plan (its suggestions are the possible duplicates).";
 
+/// Organisations and people shown in one answer unless asked for more.
+pub const ROWS: usize = 50;
+/// Timeline entries likewise.
+const ENTRIES: usize = 20;
+const ANSWER_WITHIN: i64 = 30 * 86_400;
+/// The people named with an organisation; `people_total` says how many there are.
+const ORG_PEOPLE: usize = 20;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Sort {
     #[default]
     Last,
     Count,
     Name,
+    /// The newest acquaintance first.
+    First,
+    Sent,
+    Received,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Include {
+    /// Those the owner wrote to or met.
+    #[default]
+    Written,
+    /// Senders nobody has written to.
+    #[value(name = "received_only")]
+    ReceivedOnly,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Only {
+    #[default]
+    Mail,
+    Meeting,
+}
+
+/// The page of a list.
+#[derive(Debug, Clone, Copy, Default, clap::Args)]
+pub struct PageArgs {
+    /// The most rows.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub limit: Option<u32>,
+    /// Go on from this row.
+    #[arg(long, default_value_t = 0)]
+    pub offset: u32,
+}
+
+impl PageArgs {
+    /// The rows of this page.
+    pub fn of<'a, T>(&self, all: &'a [T], default: usize) -> &'a [T] {
+        let start = (self.offset as usize).min(all.len());
+        let limit = self.limit.map_or(default, |l| l as usize);
+        &all[start..start.saturating_add(limit).min(all.len())]
+    }
+
+    /// `total`, and `next_offset` while there is more.
+    pub fn told(&self, answer: &mut Value, shown: usize, total: usize) {
+        answer["total"] = json!(total);
+        answer["offset"] = json!(self.offset);
+        let next = self.offset as usize + shown;
+        if next < total {
+            answer["next_offset"] = json!(next);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, clap::Args)]
@@ -42,11 +103,204 @@ pub struct PeopleQuery {
     /// Only people whose name, address or organisation holds this text.
     #[arg(long)]
     pub find: Option<String>,
+    /// Only people first met or written from this day, instant or span back on.
+    #[arg(long)]
+    pub first_after: Option<String>,
+    /// Only people whose last contact is before this; a day counts itself.
+    #[arg(long)]
+    pub last_before: Option<String>,
+    /// Count contacts from this day, instant or span back on; only who has one is listed.
+    #[arg(long)]
+    pub after: Option<String>,
+    /// Count contacts up to this; a day counts itself.
+    #[arg(long)]
+    pub before: Option<String>,
     /// Instead: the addresses a rule keeps from being a person, each with the rule (--find applies).
     #[arg(long)]
     pub left_out: bool,
     #[arg(long, value_enum, default_value_t)]
     pub sort: Sort,
+    #[arg(long, value_enum, default_value_t)]
+    pub include: Include,
+    #[command(flatten)]
+    pub page: PageArgs,
+}
+
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct PersonQuery {
+    /// An address, a domain, a card id, or words of a name or address; several mean any of them.
+    #[arg(required = true)]
+    pub who: Vec<String>,
+    /// Read the subjects at the source.
+    #[arg(long)]
+    pub subjects: bool,
+    /// Timeline from this day, instant or span back on.
+    #[arg(long)]
+    pub after: Option<String>,
+    /// Timeline up to this; a day counts itself.
+    #[arg(long)]
+    pub before: Option<String>,
+    /// Only this kind in the timeline.
+    #[arg(long, value_enum)]
+    pub kind: Option<Only>,
+    #[command(flatten)]
+    pub page: PageArgs,
+}
+
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct OrgQuery {
+    /// Only organisations whose domain or name holds this text.
+    #[arg(long)]
+    pub find: Option<String>,
+    /// Only organisations without contact for this long (30d, 8w, 12m, 2y).
+    #[arg(long)]
+    pub quiet: Option<String>,
+    #[command(flatten)]
+    pub page: PageArgs,
+}
+
+/// Whether and from when to when; either end may be open.
+#[derive(Clone, Copy)]
+struct Within(Option<i64>, Option<i64>);
+
+impl Within {
+    fn new(clock: &Clock, after: Option<&str>, before: Option<&str>, now: i64) -> Result<Within> {
+        Ok(Within(
+            after.map(|t| clock.after("after", t, now)).transpose()?,
+            before.map(|t| clock.before("before", t, now)).transpose()?,
+        ))
+    }
+
+    fn open(self) -> bool {
+        self.0.is_none() && self.1.is_none()
+    }
+
+    /// What has no date is in no span.
+    fn holds(self, when: Option<i64>) -> bool {
+        self.open()
+            || when.is_some_and(|w| self.0.is_none_or(|a| w >= a) && self.1.is_none_or(|b| w < b))
+    }
+}
+
+/// What the answers need beside the book: how to write a time and what a pointer leaves out.
+struct View {
+    clock: Clock,
+    all_day: HashSet<(String, String)>,
+    lone: HashMap<(String, String), String>,
+}
+
+impl View {
+    fn is_all_day(&self, i: &Interaction) -> bool {
+        // the set is empty for most: no key is built then
+        !self.all_day.is_empty()
+            && self
+                .all_day
+                .contains(&(i.pointer.source.clone(), i.pointer.id.clone()))
+    }
+
+    /// When it was, for comparing.
+    fn instant(&self, i: &Interaction) -> Option<i64> {
+        let when = i.when?;
+        Some(if self.is_all_day(i) {
+            self.clock.all_day(when)
+        } else {
+            when
+        })
+    }
+
+    /// An all-day date stays a date in every zone; everything else is a time with its offset.
+    fn written(&self, i: &Interaction) -> Option<String> {
+        let when = i.when?;
+        Some(if self.is_all_day(i) {
+            crml::time::day(when)
+        } else {
+            self.clock.time(when)
+        })
+    }
+
+    /// The time `second` of this person, written as the timeline entry it came from is.
+    fn time_of(&self, p: &Person, second: Option<i64>) -> Option<String> {
+        let second = second?;
+        match p.timeline.iter().find(|i| i.when == Some(second)) {
+            Some(i) => self.written(i),
+            None => Some(self.clock.time(second)),
+        }
+    }
+
+    /// The arguments with which `cmlc` or `calc` open what the pointer names.
+    fn open(&self, source: &str, id: &str, uid: Option<&str>) -> Option<Value> {
+        let mut parts = id.splitn(4, '/');
+        let (first, account, own, occurrence) =
+            (parts.next()?, parts.next(), parts.next(), parts.next());
+        match (first, account, own) {
+            ("event", Some(_), Some(_)) => {
+                let mut open = json!({"family": "cal", "kind": "event", "uid": uid?});
+                let lone = self.lone.get(&(source.to_owned(), id.to_owned()));
+                if let Some(at) = occurrence.or(lone.map(String::as_str)) {
+                    open["recurrence_id"] = json!(at);
+                }
+                Some(open)
+            }
+            ("email", Some(_), Some(own)) => {
+                Some(json!({"family": "cml", "kind": "message", "source": source, "id": own}))
+            }
+            // an inventory: its row number, which `cmlc` writes with an i
+            (row, None, None) => Some(
+                json!({"family": "cml", "kind": "message", "source": source, "id": format!("i{row}")}),
+            ),
+            _ => None,
+        }
+    }
+}
+
+/// A person with what is counted for the question asked.
+struct Row<'a> {
+    p: &'a Person,
+    /// From the book of those never written to: its "sent" is what they sent.
+    received_only: bool,
+    sent: usize,
+    received: usize,
+    meetings: usize,
+}
+
+impl<'a> Row<'a> {
+    fn new(p: &'a Person, received_only: bool, view: &View, within: Within) -> Row<'a> {
+        let mut row = Row {
+            p,
+            received_only,
+            sent: 0,
+            received: 0,
+            meetings: 0,
+        };
+        for i in p.timeline.iter().filter(|i| within.holds(view.instant(i))) {
+            match row.direction(i) {
+                Direction::Sent => row.sent += 1,
+                Direction::Received => row.received += 1,
+                Direction::Met => row.meetings += 1,
+            }
+        }
+        row
+    }
+
+    fn direction(&self, i: &Interaction) -> Direction {
+        if self.received_only {
+            Direction::Received
+        } else {
+            i.direction
+        }
+    }
+
+    fn contacts(&self) -> usize {
+        self.sent + self.received + self.meetings
+    }
+
+    fn latest(&self, direction: Direction) -> Option<i64> {
+        self.p
+            .timeline
+            .iter()
+            .find(|i| self.direction(i) == direction && i.when.is_some())
+            .and_then(|i| i.when)
+    }
 }
 
 pub struct Crm {
@@ -91,7 +345,7 @@ impl Crm {
     }
 
     /// Every source as it is now. One that fails fails the answer: half the mail would give wrong dates.
-    fn book(&mut self) -> Result<Book> {
+    fn input(&mut self) -> Result<Input> {
         let mut input = Input::default();
         // Every source is asked, also after one has failed: only so does one that was signed out,
         // or signed in by another person, get to say it, and forget what it holds.
@@ -105,21 +359,54 @@ impl Crm {
         if !failed.is_empty() {
             return Err(Error(failed.join("; ")));
         }
-        Ok(Book::build(input, &self.rules, self.now))
+        Ok(input)
+    }
+
+    fn book(&mut self) -> Result<Book> {
+        Ok(Book::build(self.input()?, &self.rules, self.now))
+    }
+
+    fn view(&self) -> View {
+        let mut view = View {
+            clock: Clock::new(self.config.zone.as_deref()),
+            all_day: HashSet::new(),
+            lone: HashMap::new(),
+        };
+        for s in &self.sources {
+            for marks in s.marks() {
+                let key = |id: &String| (s.name().to_owned(), id.clone());
+                view.all_day.extend(marks.all_day.iter().map(key));
+                view.lone
+                    .extend(marks.lone.iter().map(|(id, at)| (key(id), at.clone())));
+            }
+        }
+        view
     }
 
     /// An answer about contact also names the events that could not be given a time.
     fn said(&self, mut answer: Value) -> Value {
+        let view = self.view();
+        answer["zone"] = json!(view.clock.name);
         let as_utc: usize = self.sources.iter().map(|s| s.read_as_utc(self.now)).sum();
         if as_utc > 0 {
             answer["floating_read_as_utc_total"] = json!(as_utc);
         }
-        let all: Vec<_> = self.sources.iter().flat_map(Source::unplaced).collect();
+        let all: Vec<_> = self
+            .sources
+            .iter()
+            .flat_map(|s| s.unplaced().into_iter().map(|u| (s.name(), u)))
+            .collect();
         if !all.is_empty() {
             let named: Vec<Value> = all
                 .iter()
                 .take(UNPLACED_NAMED)
-                .map(|u| json!({"event": u.pointer, "why": u.why, "title": u.title}))
+                .map(|(source, u)| {
+                    let mut row = json!({"event": u.pointer, "why": u.why, "title": u.title});
+                    if let Some(open) = view.open(source, &u.pointer, u.uid.as_deref()) {
+                        row["open"] = open;
+                    }
+                    row
+                })
                 .collect();
             answer["not_placed_total"] = json!(all.len());
             // titles are text of others
@@ -139,43 +426,88 @@ impl Crm {
         if let Some(answer) = self.no_contacts() {
             return Ok(answer);
         }
-        let before =
+        let clock = Clock::new(self.config.zone.as_deref());
+        let now = self.now;
+        let quiet =
             match &q.quiet {
-                Some(span) => Some(time::before(self.now, span).ok_or_else(|| {
-                    Error("--quiet takes a span such as 30d, 8w, 12m or 2y".into())
+                Some(span) => Some(crml::time::before(now, span).ok_or_else(|| {
+                    Error("`quiet` takes a span such as 30d, 8w, 12m or 2y".into())
                 })?),
                 None => None,
             };
-        let book = self.book()?;
+        let first_after = q
+            .first_after
+            .as_deref()
+            .map(|t| clock.after("first_after", t, now))
+            .transpose()?;
+        let last_before = q
+            .last_before
+            .as_deref()
+            .map(|t| clock.before("last_before", t, now))
+            .transpose()?;
+        let within = Within::new(&clock, q.after.as_deref(), q.before.as_deref(), now)?;
+        let input = self.input()?;
+        // the same rules over the senders, as if they had been written to
+        let senders = (q.include != Include::Written && !q.left_out)
+            .then(|| Book::build(turned(&input, &self.rules), &self.rules, now));
+        let book = Book::build(input, &self.rules, now);
         if q.left_out {
-            return Ok(self.said(left_out(&book, q.find.as_deref())));
+            return Ok(self.said(left_out(&book, q.find.as_deref(), q.page)));
         }
-        let org_names = org_names(&book);
+        let view = self.view();
+        let mut org_names = org_names(&book);
+        let mut all: Vec<Row> = Vec::new();
+        if q.include != Include::ReceivedOnly {
+            all.extend(
+                book.persons
+                    .iter()
+                    .map(|p| Row::new(p, false, &view, within)),
+            );
+        }
+        if let Some(senders) = &senders {
+            for (domain, name) in self::org_names(senders) {
+                org_names.entry(domain).or_insert(name);
+            }
+            let written: HashSet<&str> = book
+                .persons
+                .iter()
+                .flat_map(|p| p.addresses.iter().map(|a| a.address.as_str()))
+                .collect();
+            all.extend(
+                senders
+                    .persons
+                    .iter()
+                    .filter(|p| {
+                        !p.addresses
+                            .iter()
+                            .any(|a| written.contains(a.address.as_str()))
+                    })
+                    .map(|p| Row::new(p, true, &view, within)),
+            );
+        }
         let has = |text: &Option<String>, needle: &str| {
             text.as_deref()
                 .is_some_and(|t| t.to_lowercase().contains(needle))
         };
-        let mut people: Vec<&Person> = book
-            .persons
-            .iter()
-            .filter(|p| before.is_none_or(|b| p.last.is_some_and(|l| l < b)))
-            .filter(|p| q.min.is_none_or(|n| p.contacts() >= n))
-            .filter(|p| {
-                q.org.as_deref().is_none_or(|o| {
+        all.retain(|row| {
+            let p = row.p;
+            (within.open() || row.contacts() > 0)
+                && quiet.is_none_or(|b| p.last.is_some_and(|l| l < b))
+                && first_after.is_none_or(|a| p.first.is_some_and(|f| f >= a))
+                && last_before.is_none_or(|b| p.last.is_some_and(|l| l < b))
+                && q.min.is_none_or(|n| row.contacts() >= n)
+                && q.org.as_deref().is_none_or(|o| {
                     let o = o.to_lowercase();
                     has(&p.organisation, &o) || has(&org_name(p, &org_names), &o)
                 })
-            })
-            .filter(|p| {
-                q.find.as_deref().is_none_or(|f| {
+                && q.find.as_deref().is_none_or(|f| {
                     let f = f.to_lowercase();
                     has(&p.name, &f)
                         || has(&p.organisation, &f)
                         || has(&org_name(p, &org_names), &f)
                         || p.addresses.iter().any(|a| a.address.contains(&f))
                 })
-            })
-            .collect();
+        });
         let name_key = |p: &Person| {
             (
                 p.name.is_none(),
@@ -185,87 +517,162 @@ impl Crm {
                     .to_lowercase(),
             )
         };
-        match q.sort {
-            Sort::Last => people.sort_by(|a, b| b.last.cmp(&a.last).then_with(|| a.id.cmp(&b.id))),
-            Sort::Count => people.sort_by(|a, b| {
-                b.contacts()
-                    .cmp(&a.contacts())
-                    .then_with(|| a.id.cmp(&b.id))
-            }),
-            Sort::Name => {
-                people.sort_by(|a, b| name_key(a).cmp(&name_key(b)).then_with(|| a.id.cmp(&b.id)))
+        let by_id = |a: &Row, b: &Row| a.p.id.cmp(&b.p.id);
+        all.sort_by(|a, b| {
+            match q.sort {
+                Sort::Last => b.p.last.cmp(&a.p.last),
+                Sort::First => b.p.first.cmp(&a.p.first),
+                Sort::Count => b.contacts().cmp(&a.contacts()),
+                Sort::Sent => b.sent.cmp(&a.sent),
+                Sort::Received => b.received.cmp(&a.received),
+                Sort::Name => name_key(a.p).cmp(&name_key(b.p)),
             }
+            .then_with(|| by_id(a, b))
+        });
+        let shown = q.page.of(&all, ROWS);
+        let rows: Vec<Value> = shown
+            .iter()
+            .map(|row| {
+                let mut value = self::row(&view, row, &org_names, now);
+                if q.include != Include::Written {
+                    value["written"] = json!(!row.received_only);
+                }
+                value
+            })
+            .collect();
+        let mut answer = json!({"version": VERSION, "answer": "people", "people": rows});
+        q.page.told(&mut answer, shown.len(), all.len());
+        Ok(self.said(answer))
+    }
+
+    /// Those of the persons that the needles name: each needle on its own, any of them.
+    fn named<'a>(&mut self, book: &'a Book, needles: &[String]) -> Result<Vec<&'a Person>> {
+        let several = needles.len() > 1;
+        let mut found: BTreeMap<&str, &Person> = BTreeMap::new();
+        for needle in needles {
+            // a card id stands for the addresses of that card
+            let card = self.shelf.addresses_of(&self.config, needle)?;
+            let matching = |test: &dyn Fn(&Person) -> bool| -> Vec<&'a Person> {
+                book.persons.iter().filter(|p| test(p)).collect()
+            };
+            let mut here = matching(&|p| {
+                p.addresses
+                    .iter()
+                    .any(|a| a.address == *needle || card.contains(&a.address))
+            });
+            let domain = !needle.contains(['@', ' ']) && needle.contains('.');
+            if here.is_empty() && card.is_empty() && domain {
+                let end = format!("@{needle}");
+                here = matching(&|p| p.addresses.iter().any(|a| a.address.ends_with(&end)));
+            }
+            // in a list only whole addresses and domains, else a word would widen it without saying
+            if here.is_empty() && card.is_empty() && !several {
+                let words: Vec<&str> = needle
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                here = matching(&|p| {
+                    p.addresses
+                        .iter()
+                        .any(|a| a.address.contains(needle.as_str()))
+                        || (!words.is_empty()
+                            && p.name.as_deref().is_some_and(|n| {
+                                let n = n.to_lowercase();
+                                words.iter().all(|w| n.contains(w))
+                            }))
+                });
+            }
+            found.extend(here.into_iter().map(|p| (p.id.as_str(), p)));
         }
-        let rows: Vec<Value> = people.iter().map(|p| self.row(p, &org_names)).collect();
-        Ok(self.said(json!({"version": VERSION, "answer": "people", "people": rows})))
+        Ok(found.into_values().collect())
     }
 
-    fn row(&self, p: &Person, org_names: &BTreeMap<String, String>) -> Value {
-        json!({
-            "id": p.id,
-            "name": p.name,
-            "address": p.addresses.first().map(|a| &a.address),
-            "organisation": p.organisation,
-            "organisation_name": org_name(p, org_names),
-            "first": p.first.map(time::day),
-            "last": p.last.map(time::day),
-            "sent": p.sent,
-            "received": p.received,
-            "meetings": p.meetings,
-            "quiet_days": p.last.map(|l| (self.now - l).max(0) / 86_400),
-        })
-    }
-
-    /// Everything about one person; `who` is an address, or a part of a name or address.
-    pub fn person(&mut self, who: &str, with_subjects: bool) -> Result<Value> {
+    /// One person, the tallies and a page of the timeline.
+    pub fn person(&mut self, q: &PersonQuery) -> Result<Value> {
         if let Some(answer) = self.no_contacts() {
             return Ok(answer);
         }
-        let book = self.book()?;
-        let org_names = org_names(&book);
-        let needle = who.trim().to_lowercase();
-        if needle.is_empty() {
-            return Err(Error("name a person".into()));
-        }
-        let mut found: Vec<&Person> = book
-            .persons
+        let clock = Clock::new(self.config.zone.as_deref());
+        let within = Within::new(&clock, q.after.as_deref(), q.before.as_deref(), self.now)?;
+        let needles: Vec<String> = q
+            .who
             .iter()
-            .filter(|p| p.addresses.iter().any(|a| a.address == needle))
+            .map(|w| w.trim().to_lowercase())
+            .filter(|w| !w.is_empty())
             .collect();
-        if found.is_empty() {
-            found = book
-                .persons
-                .iter()
-                .filter(|p| {
-                    p.name
-                        .as_deref()
-                        .is_some_and(|n| n.to_lowercase().contains(&needle))
-                        || p.addresses.iter().any(|a| a.address.contains(&needle))
-                })
-                .collect();
+        if needles.is_empty() {
+            return Err(Error("name a person in `who`".into()));
         }
+        let input = self.input()?;
+        let now = self.now;
+        let ahead: Vec<_> = input
+            .events
+            .iter()
+            .filter(|e| e.start.is_some_and(|s| s > now))
+            .cloned()
+            .collect();
+        let book = Book::build(input, &self.rules, now);
+        let view = self.view();
+        let org_names = org_names(&book);
+        let found = self.named(&book, &needles)?;
         let p = match found.as_slice() {
-            [] => return Err(Error("no person matches".into())),
+            [] => {
+                let rule = book
+                    .left_out
+                    .iter()
+                    .find(|l| needles.contains(&l.address))
+                    .map(|l| {
+                        format!(
+                            " That address is left out by the rule `{}`.",
+                            rule(l.reason)
+                        )
+                    });
+                return Err(Error(format!(
+                    "no person matches: only those the owner wrote to or met are people, received mail alone \
+                     creates nobody.{} For others search the mail (cmlc `search` with `with`), or list them \
+                     with `people` and include=received_only.",
+                    rule.unwrap_or_default()
+                )));
+            }
             [p] => *p,
             several => {
-                let rows: Vec<Value> = several.iter().map(|p| self.row(p, &org_names)).collect();
-                return Ok(
-                    self.said(json!({"version": VERSION, "answer": "candidates", "people": rows}))
-                );
+                let shown = q.page.of(several, ROWS);
+                let rows: Vec<Value> = shown
+                    .iter()
+                    .map(|p| {
+                        let row = Row::new(p, false, &view, Within(None, None));
+                        self::row(&view, &row, &org_names, now)
+                    })
+                    .collect();
+                let mut answer =
+                    json!({"version": VERSION, "answer": "candidates", "people": rows});
+                q.page.told(&mut answer, shown.len(), several.len());
+                return Ok(self.said(answer));
             }
         };
-        let subjects = if with_subjects {
-            self.subjects(p)?
+        let kind = q.kind.map(|k| match k {
+            Only::Mail => Kind::Mail,
+            Only::Meeting => Kind::Meeting,
+        });
+        let wanted: Vec<&Interaction> = p
+            .timeline
+            .iter()
+            .filter(|i| kind.is_none_or(|k| i.kind == k) && within.holds(view.instant(i)))
+            .collect();
+        let shown = q.page.of(&wanted, ENTRIES);
+        let subjects = if q.subjects {
+            self.subjects(shown)?
         } else {
             HashMap::new()
         };
-        let mut person = self.row(p, &org_names);
+        let row = Row::new(p, false, &view, Within(None, None));
+        let mut person = self::row(&view, &row, &org_names, now);
         person["addresses"] = p
             .addresses
             .iter()
             .map(|a| {
                 json!({"address": a.address, "sent": a.sent, "received": a.received,
-                       "meetings": a.meetings, "last": a.last.map(time::day)})
+                       "meetings": a.meetings, "last": view.time_of(p, a.last)})
             })
             .collect();
         person["phones"] = json!(p.phones);
@@ -275,12 +682,15 @@ impl Crm {
             .iter()
             .map(|c| json!({"source": c.source, "id": c.id}))
             .collect();
-        person["timeline"] = p
-            .timeline
+        let last_met = p.timeline.iter().find(|i| i.kind == Kind::Meeting);
+        person["last_met"] = json!(last_met.and_then(|i| view.written(i)));
+        person["next_met"] = json!(next_met(&view, p, ahead, &self.rules, now));
+        person["by_year"] = by_year(&view, p);
+        person["timeline"] = shown
             .iter()
             .map(|i| {
                 let mut entry = json!({
-                    "date": i.when.map(time::day),
+                    "date": view.written(i),
                     "kind": match i.kind { Kind::Mail => "mail", Kind::Meeting => "meeting" },
                     "direction": match i.direction {
                         Direction::Sent => "sent", Direction::Received => "received", Direction::Met => "met",
@@ -290,21 +700,37 @@ impl Crm {
                     "message_id": i.pointer.message_id,
                     "with": i.who,
                 });
+                let uid = i.pointer.message_id.as_deref();
+                if let Some(open) = view.open(&i.pointer.source, &i.pointer.id, uid) {
+                    entry["open"] = open;
+                }
                 if let Some(s) = subjects.get(&(i.pointer.source.as_str(), i.pointer.id.as_str())) {
                     entry["subject"] = json!(s);
                 }
                 entry
             })
             .collect();
-        Ok(self.said(json!({"version": VERSION, "answer": "person", "person": person})))
+        let mut answer = json!({"version": VERSION, "answer": "person", "person": person});
+        q.page.told(&mut answer, shown.len(), wanted.len());
+        Ok(self.said(answer))
+    }
+
+    /// Coming dates of the address books.
+    pub fn cards(&mut self, find: Option<&str>, upcoming: &str, page: PageArgs) -> Result<Value> {
+        let clock = Clock::new(self.config.zone.as_deref());
+        let until = clock.ahead(upcoming, self.now)?;
+        self.shelf
+            .anniversaries(&self.config, find, (clock.date(self.now), until), page)
     }
 
     /// Read at the sources, now.
-    fn subjects<'a>(&mut self, p: &'a Person) -> Result<HashMap<(&'a str, &'a str), String>> {
+    fn subjects<'a>(
+        &mut self,
+        shown: &[&'a Interaction],
+    ) -> Result<HashMap<(&'a str, &'a str), String>> {
         let mut all = HashMap::new();
         for s in &mut self.sources {
-            let (name, ids): (Vec<&'a str>, Vec<&'a str>) = p
-                .timeline
+            let (name, ids): (Vec<&'a str>, Vec<&'a str>) = shown
                 .iter()
                 .filter(|i| i.pointer.source == s.name())
                 .map(|i| (i.pointer.source.as_str(), i.pointer.id.as_str()))
@@ -322,45 +748,79 @@ impl Crm {
         Ok(all)
     }
 
-    pub fn orgs(&mut self) -> Result<Value> {
+    pub fn orgs(&mut self, q: &OrgQuery) -> Result<Value> {
         if let Some(answer) = self.no_contacts() {
             return Ok(answer);
         }
+        let quiet =
+            match &q.quiet {
+                Some(span) => Some(crml::time::before(self.now, span).ok_or_else(|| {
+                    Error("`quiet` takes a span such as 30d, 8w, 12m or 2y".into())
+                })?),
+                None => None,
+            };
         let book = self.book()?;
+        let view = self.view();
         let by_id: HashMap<&str, &Person> =
             book.persons.iter().map(|p| (p.id.as_str(), p)).collect();
-        let orgs: Vec<Value> = book
+        let find = q.find.as_deref().map(str::to_lowercase);
+        let all: Vec<_> = book
             .organisations
             .iter()
-            .map(|o| {
-                let people: Vec<Value> = o
+            .filter_map(|o| {
+                let mut people: Vec<&Person> = o
                     .people
                     .iter()
-                    .filter_map(|id| by_id.get(id.as_str()))
-                    .map(|p| {
-                        json!({"id": p.id, "name": p.name,
-                               "address": p.addresses.first().map(|a| &a.address),
-                               "last": p.last.map(time::day)})
-                    })
+                    .filter_map(|id| by_id.get(id.as_str()).copied())
                     .collect();
-                json!({"domain": o.domain, "name": o.name, "people": people})
+                people.sort_by(|a, b| b.last.cmp(&a.last).then_with(|| a.id.cmp(&b.id)));
+                let found = find.as_ref().is_none_or(|f| {
+                    o.domain.contains(f)
+                        || o.name
+                            .as_ref()
+                            .is_some_and(|n| n.to_lowercase().contains(f))
+                });
+                let last = people.first().and_then(|p| p.last);
+                (found && quiet.is_none_or(|b| last.is_some_and(|l| l < b))).then_some((o, people))
             })
             .collect();
-        Ok(self.said(json!({"version": VERSION, "answer": "orgs", "organisations": orgs})))
+        let shown = q.page.of(&all, ROWS);
+        let orgs: Vec<Value> = shown
+            .iter()
+            .map(|(o, people)| {
+                let rows: Vec<Value> = people
+                    .iter()
+                    .take(ORG_PEOPLE)
+                    .map(|p| {
+                        json!({"id": p.id, "address_id": p.id, "name": p.name,
+                               "address": p.addresses.first().map(|a| &a.address),
+                               "last": view.time_of(p, p.last)})
+                    })
+                    .collect();
+                json!({"domain": o.domain, "name": o.name.as_ref().unwrap_or(&o.domain),
+                       "last": people.first().and_then(|p| view.time_of(p, p.last)),
+                       "people_total": people.len(), "people": rows})
+            })
+            .collect();
+        let mut answer = json!({"version": VERSION, "answer": "orgs", "organisations": orgs});
+        q.page.told(&mut answer, shown.len(), all.len());
+        Ok(self.said(answer))
     }
 
-    pub fn duplicates(&mut self) -> Result<Value> {
+    pub fn duplicates(&mut self, page: PageArgs) -> Result<Value> {
         if let Some(answer) = self.no_contacts() {
             return Ok(answer);
         }
-        let suggestions: Vec<Value> = self
-            .book()?
-            .suggestions
+        let all = self.book()?.suggestions;
+        let shown = page.of(&all, ROWS);
+        let suggestions: Vec<Value> = shown
             .iter()
             .map(|s| json!({"name": s.name, "addresses": s.addresses, "reason": s.reason}))
             .collect();
-        Ok(self
-            .said(json!({"version": VERSION, "answer": "duplicates", "suggestions": suggestions})))
+        let mut answer =
+            json!({"version": VERSION, "answer": "duplicates", "suggestions": suggestions});
+        page.told(&mut answer, shown.len(), all.len());
+        Ok(self.said(answer))
     }
 
     /// The address books beside the sources of contact: every configured source is tried and listed once,
@@ -425,15 +885,155 @@ fn rule(reason: Reason) -> &'static str {
     }
 }
 
-fn left_out(book: &Book, find: Option<&str>) -> Value {
+fn left_out(book: &Book, find: Option<&str>, page: PageArgs) -> Value {
     let find = find.map(str::to_lowercase);
-    let rows: Vec<Value> = book
+    let all: Vec<&LeftOut> = book
         .left_out
         .iter()
         .filter(|l| find.as_ref().is_none_or(|f| l.address.contains(f)))
-        .map(|LeftOut { address, reason }| json!({"address": address, "reason": rule(*reason)}))
         .collect();
-    json!({"version": VERSION, "answer": "left_out", "left_out": rows})
+    let shown = page.of(&all, ROWS);
+    let rows: Vec<Value> = shown
+        .iter()
+        .map(|l| json!({"address": l.address, "reason": rule(l.reason)}))
+        .collect();
+    let mut answer = json!({"version": VERSION, "answer": "left_out", "left_out": rows});
+    page.told(&mut answer, shown.len(), all.len());
+    answer
+}
+
+fn row(view: &View, row: &Row, org_names: &BTreeMap<String, String>, now: i64) -> Value {
+    let p = row.p;
+    json!({
+        "id": p.id,
+        "address_id": p.id,
+        "name": p.name,
+        "address": p.addresses.first().map(|a| &a.address),
+        "organisation": p.organisation,
+        "organisation_name": org_name(p, org_names),
+        "first": view.time_of(p, p.first),
+        "last": view.time_of(p, p.last),
+        "last_sent": view.time_of(p, row.latest(Direction::Sent)),
+        "last_received": view.time_of(p, row.latest(Direction::Received)),
+        "sent": row.sent,
+        "received": row.received,
+        "meetings": row.meetings,
+        "quiet_days": p.last.map(|l| (now - l).max(0) / 86_400),
+    })
+}
+
+/// The mail turned round, so that the rules judge senders as they judge those written to. What the owner
+/// wrote and what is bulk makes nobody; its list ids still tell which addresses are lists.
+fn turned(input: &Input, rules: &Rules) -> Input {
+    let messages = input
+        .messages
+        .iter()
+        .map(|m| {
+            let by_owner = m.sent
+                || m.from
+                    .iter()
+                    .any(|f| rules.is_own(&f.address.trim().to_lowercase()));
+            Message {
+                sent: true,
+                from: Vec::new(),
+                recipients: if by_owner || m.is_bulk() {
+                    Vec::new()
+                } else {
+                    m.from.clone()
+                },
+                ..m.clone()
+            }
+        })
+        .collect();
+    Input {
+        messages,
+        events: Vec::new(),
+        cards: input.cards.clone(),
+    }
+}
+
+/// The next meeting with this person, by the same rules as past ones: the book keeps nothing of the
+/// future, so one is built from the coming events alone, as of a day far enough ahead.
+fn next_met(
+    view: &View,
+    p: &Person,
+    ahead: Vec<crml::Event>,
+    rules: &Rules,
+    now: i64,
+) -> Option<String> {
+    let input = Input {
+        events: ahead,
+        ..Input::default()
+    };
+    let book = Book::build(input, rules, now.saturating_add(100 * 366 * 86_400));
+    book.persons
+        .iter()
+        .filter(|other| {
+            other
+                .addresses
+                .iter()
+                .any(|a| p.addresses.iter().any(|own| own.address == a.address))
+        })
+        .flat_map(|other| &other.timeline)
+        .min_by_key(|i| i.when.unwrap_or(i64::MAX))
+        .and_then(|i| view.written(i))
+}
+
+#[derive(Default)]
+struct Year {
+    sent: usize,
+    received: usize,
+    meetings: usize,
+    mine: Vec<i64>,
+    theirs: Vec<i64>,
+}
+
+/// Days, to one decimal.
+fn median(mut all: Vec<i64>) -> Option<f64> {
+    all.sort_unstable();
+    let n = all.len();
+    let middle = (*all.get(n / 2)? + all[(n - 1) / 2]) as f64 / 2.0;
+    Some((middle / 8640.0).round() / 10.0)
+}
+
+/// Contacts by year, and how long an answer took: from the first mail of one side's turn to the next mail
+/// of the other. The book knows no threads, so mail that comes later than [`ANSWER_WITHIN`] is taken for a
+/// new matter and not for an answer.
+fn by_year(view: &View, p: &Person) -> Value {
+    let mut years: BTreeMap<i16, Year> = BTreeMap::new();
+    let mut turn: Option<(Direction, i64)> = None;
+    // oldest first
+    for i in p.timeline.iter().rev() {
+        let Some(when) = view.instant(i) else {
+            continue;
+        };
+        let year = years.entry(view.clock.date(when).year()).or_default();
+        match i.direction {
+            Direction::Sent => year.sent += 1,
+            Direction::Received => year.received += 1,
+            Direction::Met => {
+                year.meetings += 1;
+                continue;
+            }
+        }
+        match turn {
+            Some((side, _)) if side == i.direction => continue,
+            Some((_, began)) if when - began <= ANSWER_WITHIN => match i.direction {
+                Direction::Sent => year.mine.push(when - began),
+                _ => year.theirs.push(when - began),
+            },
+            _ => {}
+        }
+        turn = Some((i.direction, when));
+    }
+    years
+        .into_iter()
+        .map(|(year, y)| {
+            json!({"year": year, "sent": y.sent, "received": y.received, "meetings": y.meetings,
+                   "median_reply_days_mine": median(y.mine),
+                   "median_reply_days_theirs": median(y.theirs)})
+        })
+        .collect()
 }
 
 /// How many addresses each rule kept out, every rule named.

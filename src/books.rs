@@ -4,11 +4,13 @@
 //! The address books of the configuration, and the one book proposed from them. Card text is written by
 //! others: it is only ever inside `from_cards`.
 
+use crate::answer::{PageArgs, ROWS};
 use crate::config::{Config, SourceConfig};
 use crate::error::{Error, Result};
 use crate::signin::Access;
 use crate::source::secret;
 use crate::text::{self, cut, plain};
+use calz::jiff::civil::Date;
 use crmb::jmap::JmapBook;
 use crmb::plan::{Packed, Proposed, SourceBook, plan};
 use crmb::{
@@ -33,6 +35,8 @@ const ORIGINALS: usize = 10;
 
 /// The joins of one person shown with the card.
 const JOINS: usize = 10;
+/// Candidates of one `card` question unless asked for more.
+const CANDIDATES: usize = 20;
 
 /// One thing that is read, and read again, on its own: a vCard file, an address book of a CardDAV server, an
 /// account of a mail server. Its cards are held packed.
@@ -785,10 +789,15 @@ impl Shelf {
             let total = json!(all.len());
             ("suggestions", total, all.skip(offset).take(limit).collect())
         };
+        let shown = rows.len();
         let mut page = Value::Array(rows);
         cut(&mut page, CUT);
         let mut answer = json!({"answer": name, "counts": proposed.counts(), "total": total,
                "offset": offset, "note": NOTE, "from_cards": page});
+        let next = offset + shown;
+        if answer["total"].as_u64().is_some_and(|t| (next as u64) < t) {
+            answer["next_offset"] = json!(next);
+        }
         if let Some(gaps) = &self.incomplete {
             answer["incomplete"] = gaps.clone();
         }
@@ -842,23 +851,31 @@ impl Shelf {
             .map_err(written)
     }
 
-    /// `who` is an id, a mail address, a telephone number, or words of the card. `originals`: the text of
-    /// the source cards, from this character on.
+    /// `who` is an id, a mail address, a telephone number, or words of the card; several mean any of them.
+    /// `originals`: the text of the source cards, from this character on.
     pub fn card(
         &mut self,
         config: &Config,
-        who: &str,
+        who: &[String],
         full: bool,
         originals: Option<usize>,
+        page: PageArgs,
     ) -> Result<Value> {
-        let who = who.trim();
-        let needle = fold(who);
-        if needle.is_empty() {
-            return Err(Error("who is empty".into()));
+        let needles: Vec<(&str, String)> = who
+            .iter()
+            .map(|w| (w.trim(), fold(w.trim())))
+            .filter(|(_, folded)| !folded.is_empty())
+            .collect();
+        if needles.is_empty() {
+            return Err(Error("`who` is empty".into()));
         }
         let country = config.country.as_deref();
         let joined = self.joined(config)?;
-        let found = find(joined, country, who, &needle);
+        let mut found = BTreeSet::new();
+        for (who, needle) in &needles {
+            found.extend(find(joined, country, who, needle));
+        }
+        let found: Vec<usize> = found.into_iter().collect();
         let proposed = &joined.proposed;
         let mut answer = match found[..] {
             [] => {
@@ -867,20 +884,83 @@ impl Shelf {
                 } else {
                     ""
                 };
-                return Err(Error(format!("no card matches{unread}")));
+                return Err(Error(format!(
+                    "no card matches{unread}; try fewer words, or `person` for those without a card"
+                )));
             }
             [at] => self.one(config, at, full, originals),
             _ => {
                 let brief = |&at: &usize| {
                     let card = proposed.card(at);
-                    json!({"id": proposed.id(at), "name": crmb::name_of(&card["name"]),
+                    json!({"id": proposed.id(at), "card_id": proposed.id(at),
+                           "name": crmb::name_of(&card["name"]),
                            "address": crmb::addresses(&card, country).first().map(ToString::to_string)})
                 };
-                let mut rows = json!(found.iter().take(20).map(brief).collect::<Vec<_>>());
+                let shown = page.of(&found, CANDIDATES);
+                let mut rows = json!(shown.iter().map(brief).collect::<Vec<_>>());
                 cut(&mut rows, CUT);
-                json!({"answer": "cards", "total": found.len(), "note": NOTE, "from_cards": rows})
+                let mut answer = json!({"answer": "cards", "note": NOTE, "from_cards": rows});
+                page.told(&mut answer, shown.len(), found.len());
+                answer
             }
         };
+        if let Some(gaps) = &self.incomplete {
+            answer["incomplete"] = gaps.clone();
+        }
+        Ok(answer)
+    }
+
+    /// The mail addresses of the card with this id, lowercase; none when `id` is no card id.
+    pub fn addresses_of(&mut self, config: &Config, id: &str) -> Result<Vec<String>> {
+        let Ok(id) = PersonId::parse(id) else {
+            return Ok(Vec::new());
+        };
+        let proposed = &self.joined(config)?.proposed;
+        Ok(proposed
+            .find(id)
+            .into_iter()
+            .flat_map(|at| proposed.sources(at))
+            .flat_map(|(_, _, card)| crmb::addresses(&card, config.country.as_deref()))
+            .map(|a| a.as_str().to_ascii_lowercase())
+            .collect())
+    }
+
+    /// The people with a birthday or another date in `from..=until`, the next one first.
+    pub fn anniversaries(
+        &mut self,
+        config: &Config,
+        find: Option<&str>,
+        (from, until): (Date, Date),
+        page: PageArgs,
+    ) -> Result<Value> {
+        let needle = find.map(fold).filter(|n| !n.is_empty());
+        let proposed = &self.joined(config)?.proposed;
+        let mut found: Vec<(Date, String, Value)> = Vec::new();
+        for at in 0..proposed.len() {
+            let card = proposed.card(at);
+            if needle.as_ref().is_some_and(|n| !holds(&card, n)) {
+                continue;
+            }
+            let mut dates: Vec<(Date, Value)> = crmb::entries(&card, "anniversaries")
+                .into_iter()
+                .filter_map(|a| coming(a, from))
+                .filter(|(next, _)| *next <= until)
+                .collect();
+            dates.sort_by_key(|d| d.0);
+            if let Some(first) = dates.first().map(|d| d.0) {
+                let name = crmb::name_of(&card["name"]).unwrap_or_default();
+                let dates: Vec<Value> = dates.into_iter().map(|d| d.1).collect();
+                let row = json!({"card_id": proposed.id(at), "name": name, "anniversaries": dates});
+                found.push((first, fold(&name), row));
+            }
+        }
+        found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        let shown = page.of(&found, ROWS);
+        let mut rows = Value::Array(shown.iter().map(|f| f.2.clone()).collect());
+        cut(&mut rows, CUT);
+        let mut answer = json!({"answer": "anniversaries", "after": from.to_string(),
+            "before": until.to_string(), "note": NOTE, "from_cards": rows});
+        page.told(&mut answer, shown.len(), found.len());
         if let Some(gaps) = &self.incomplete {
             answer["incomplete"] = gaps.clone();
         }
@@ -922,7 +1002,7 @@ impl Shelf {
                     .collect::<Vec<_>>()
             );
         }
-        let mut answer = json!({"answer": "card", "id": id, "books": books, "joins_total": joins,
+        let mut answer = json!({"answer": "card", "card_id": id, "id": id, "books": books, "joins_total": joins,
                "suggestions_total": asked_total, "note": NOTE, "from_cards": from_cards});
         if originals.is_some() {
             answer["originals_total"] = json!(count);
@@ -994,6 +1074,47 @@ impl Shelf {
         }
         row
     }
+}
+
+/// The next time one anniversary of a card comes, from `from` on, and how it is answered.
+fn coming(a: &Value, from: Date) -> Option<(Date, Value)> {
+    let date = &a["date"];
+    let (year, month, day) = match date["utc"].as_str() {
+        Some(utc) => {
+            let mut parts = utc.get(..10)?.split('-').map(|p| p.parse::<i64>().ok());
+            (Some(parts.next()??), parts.next()??, parts.next()??)
+        }
+        None => (
+            date["year"].as_i64(),
+            date["month"].as_i64()?,
+            date["day"].as_i64()?,
+        ),
+    };
+    let month = i8::try_from(month).ok()?;
+    let day = i8::try_from(day).ok()?;
+    // 29 February is kept on the 28th in other years; a date that never exists is none
+    Date::new(2000, month, day).ok()?;
+    let on = |year: i16| {
+        Date::new(year, month, day)
+            .or_else(|_| Date::new(year, month, day - 1))
+            .ok()
+    };
+    let mut next = on(from.year())?;
+    if next < from {
+        next = on(from.year().checked_add(1)?)?;
+    }
+    let kind = match a["kind"].as_str() {
+        Some("birth") => "birth",
+        Some("death") => "death",
+        Some("wedding") => "wedding",
+        _ => "other",
+    };
+    let mut row = json!({"kind": kind, "next": next.to_string()});
+    if let Some(year) = year {
+        row["year"] = json!(year);
+        row["years"] = json!(i64::from(next.year()) - year);
+    }
+    Some((next, row))
 }
 
 /// The places of the people `who` names.

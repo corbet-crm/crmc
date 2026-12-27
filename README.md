@@ -17,9 +17,9 @@ crmc --config crmc.toml people
 ```
 
 ```
-name  address                  organisation  first       last        sent  recv  met  quiet
-      bo@example.net           example.net   2025-11-20  2025-12-10  2     0     0    5m
-      ann@roofing.example.com  example.com   2024-02-01  2024-02-03  1     1     0    27m
+name  address                  organisation  first                   last                    sent  recv  met  quiet
+      bo@example.net           example.net   2025-11-20T00:00+00:00  2025-12-10T00:00+00:00  2     0     0    5m
+      ann@roofing.example.com  example.com   2024-02-01T00:00+00:00  2024-02-03T00:00+00:00  1     1     0    27m
 ```
 
 (An inventory holds no display names, so the name column is empty here.)
@@ -44,16 +44,25 @@ The sign-in gives the full rights of the person at that server, to change and se
 
 | Command | Answer |
 |---|---|
-| `crmc people [--quiet 12m] [--min N] [--org X] [--find TEXT] [--sort last\|count\|name]` | name, address, organisation, first and last contact, sent, received, meetings, quiet since |
-| `crmc person WHO [--subjects]` | everything about one person and the timeline, as pointers to the source; subjects are read at the source only when asked. Exit code 2 and a list when several people match |
-| `crmc orgs` | organisations with their people |
+| `crmc people [--quiet 12m] [--min N] [--org X] [--find TEXT] [--first-after T] [--last-before T] [--after T] [--before T] [--sort last\|count\|name\|first\|sent\|received] [--include written\|received_only\|all]` | name, address, organisation, first and last contact (also last sent and received, in `--json`), sent, received, meetings, quiet since. With `--after`/`--before` the counts are of that span and only who has contact in it is listed. `--include` adds the senders nobody has written to (`written: false`) |
+| `crmc person WHO... [--subjects] [--after T] [--before T] [--kind mail\|meeting]` | one person: last sent, received and met, the next meeting (of a series: within a year), tallies and median reply times by year, and a page of the timeline (20); subjects of that page are read only when asked. WHO is an address, a domain, a card id, or words of a name; several mean any of them. Exit code 2 and a list when several people match |
+| `crmc orgs [--find TEXT] [--quiet 12m]` | organisations with their last contact and up to 20 of their people; the name is the domain when no card gives one |
 | `crmc duplicates` | addresses that may be one person, with the reason |
+| `crmc cards [--find TEXT] [--upcoming 14d]` | birthdays and other dates of the address books that are coming, the next first |
 | `crmc people --left-out [--find TEXT]` | instead of people: the addresses written to or met that a rule keeps out, each with the rule (`list`, `role`, `relay`, `pattern`, `mass`) |
 | `crmc check` | tries every configured source, address books included, and says what it can read (exit code 1 when one fails); how many addresses each rule kept out; the addresses that sent mail but are not declared as own |
 | `crmc books` | the address books, their cards, and what of them could not be read |
-| `crmc card WHO [--full] [--originals [--from N]]` | one person of all address books joined, with what each join rests on; WHO is an id, mail address, telephone number or words. `--full` adds every field with its source and the source cards. `--originals` adds the text of each source card as written (from a mail server: its JSContact card), 4000 characters at a time, `--from` to go on. Exit code 2 and a list when several match |
+| `crmc card WHO [--full] [--originals [--from N]]` | one person of all address books joined, with what each join rests on; WHO is an id, mail address, telephone number or words. `--full` adds every field with its source and the source cards. `--originals` adds the text of each source card as written (from a mail server: its JSContact card), 4000 characters at a time, `--from` to go on. Several WHO mean any of them. Exit code 2 and a list when several match |
 | `crmc plan [--out FILE] [--weak] [--offset N] [--limit N]` | the proposed joined book and the pairs left apart, each with the reason; with `--weak` the joins that rest on little (same name and telephone number) instead. `--out` writes it to a new file for its owner only. Nothing is written to a server |
-| `crmc mcp` | the same questions for agents, over MCP on standard input and output (tools `people`, `person`, `orgs`, `duplicates`, `books`, `card` with `originals`, `suggestions` with `weak`, `check`) |
+| `crmc mcp` | the same questions for agents, over MCP on standard input and output (tools `people`, `person`, `orgs`, `duplicates`, `cards`, `books`, `card` with `originals`, `suggestions` with `weak`, `check`) |
+
+Lists are paged: `--limit` (50 rows; 20 for the timeline and card candidates) and `--offset`; the answer says `total`, and `next_offset` while there is more.
+
+**Times.** Wherever a time is asked for (`T`): a day (`2026-05-01`), an instant (`2026-05-01T14:00+02:00`, also with `[Europe/Zurich]`), or a span back from now (`30d`, `8w`, `12m`, `2y`; months and years by the calendar). A day as `before` includes that day; an instant as `before` excludes itself. Answers give times to the minute with the offset, in `zone` of the configuration (else UTC), named once as `zone`; an all-day meeting stays a date.
+
+**Opening in the other tools.** A timeline entry and an event that could not be placed carry `open`, the arguments for `cmlc` (`{"family":"cml","kind":"message","source":..,"id":..}`) or `calc` (`{"family":"cal","kind":"event","uid":..,"recurrence_id":..}`). `source` is the name of the source here: give it the same name in `cmlc`, with one source here for each mail account.
+
+**Reply times** are estimates, as no threads are known: from the first mail of one side's turn to the next mail of the other side, left out when that took more than 30 days.
 
 Every question: `--json` for a versioned shape (`"version": 1`), `--config FILE`, `--now YYYY-MM-DD` to answer as of a day.
 
@@ -106,13 +115,13 @@ A command reads every source anew. `crmc mcp` keeps what it has read in memory w
 
 | Rule | Detail |
 |---|---|
-| Who becomes a person | somebody you wrote to, or met in an event with both of you in it. Received mail alone creates nobody |
+| Who becomes a person | somebody you wrote to, or met in an event with both of you in it. Received mail alone creates nobody (`people --include` lists such senders apart) |
 | Own addresses | declared under `own`, with every plus form |
 | Not a person | role names (info, support, noreply, ...; English, German, French, Italian), marketplace and ticket relays, declared patterns |
 | Mailing lists | an address whose "@" replaced by "." is a List-Id seen anywhere is a list |
 | Way out | `people = [...]` makes an address a person whatever the lists say; so does the address book card of one human being against a `List-Id` and the built-in lists |
 | Drafts, junk, trash | are no contact; a message moved there stops counting, one moved out counts again |
-| Invitations | a meeting counts when the owner organises it, has accepted it or may attend, or when it names no organiser and keeps no answer of the owner; rooms, resources and groups are no people |
+| Invitations | an appointment noted without participants is no contact; a meeting counts when the owner organises it, has accepted it or may attend, or when it names no organiser and keeps no answer of the owner; rooms, resources and groups are no people |
 | Bulk mail | never counts; what you wrote counts even when a copy came back through a list |
 | Mass mail | more than 20 people creates nobody |
 | Organisation | the registrable domain, never of a private provider |
