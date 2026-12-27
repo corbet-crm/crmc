@@ -6,9 +6,9 @@
 
 use crate::config::{Config, SourceConfig};
 use crate::error::{Error, Result};
+use crate::signin::Access;
 use crate::source::secret;
 use crate::text::{self, cut, plain};
-use cmll::{Client, Login};
 use crmb::jmap::JmapBook;
 use crmb::plan::{Packed, Proposed, SourceBook, plan};
 use crmb::{
@@ -153,6 +153,8 @@ struct Held {
 /// What was read, kept while the program runs: a unit is read again only when it says it changed.
 #[derive(Default)]
 pub struct Shelf {
+    /// How each JMAP source signs in, by name.
+    access: HashMap<String, Access>,
     /// One for each configured source; `None` for one that holds no book or could not be read.
     held: Vec<Option<Held>>,
     /// The sources that could not be read: name and why.
@@ -290,8 +292,7 @@ fn vcard(name: &str, path: &Path, from: Before) -> Result<Held> {
 fn jmap(
     name: &str,
     url: &str,
-    user: &str,
-    password: &str,
+    access: &mut Access,
     accounts: &[String],
     from: Before,
 ) -> Result<Held> {
@@ -302,6 +303,10 @@ fn jmap(
     } = from;
     let failed = |e: &dyn std::fmt::Display| Error(format!("source {name}: {e}"));
     let owner = Owner::Person(PersonId::from(derived_id("owner", "", "")));
+    // before anything kept is handed on: nothing is answered after `sign-out`
+    if access.is_session() {
+        access.login(url).map_err(|e| failed(&e))?;
+    }
     let mut held = Held::default();
     let mut without_contacts = Vec::new();
     let mut units = old.units;
@@ -322,8 +327,7 @@ fn jmap(
         let server = match old.map(|u| u.watch) {
             Some(Watch::Jmap(book, _)) if book.state().is_ok() => book,
             _ => {
-                let login = Login::basic(url, user, secret(password)?);
-                let client = Client::connect(&login).map_err(|e| failed(&e))?;
+                let client = access.client(url).map_err(|e| failed(&e))?;
                 let id = client.account(account).map_err(|e| failed(&e))?;
                 // an account without contacts has no book
                 if !client.accounts().iter().any(|a| {
@@ -536,9 +540,31 @@ impl Shelf {
                     url,
                     user,
                     password,
+                    provider,
                     accounts,
                     ..
-                } => jmap(name, url, user, password, accounts, from),
+                } => {
+                    let access = self.access.entry(name.clone()).or_insert_with(|| {
+                        Access::new(user.as_deref(), password.as_deref(), provider.as_ref())
+                    });
+                    let left = from.left;
+                    match jmap(name, url, access, accounts, from) {
+                        // a token the server ended while the book was read: renewed, read once more
+                        Err(e) => match access.renewed(&e) {
+                            Ok(true) => {
+                                let again = Before {
+                                    left,
+                                    held: Held::default(),
+                                    changed: &mut changed,
+                                };
+                                jmap(name, url, access, accounts, again)
+                            }
+                            Ok(false) => Err(e),
+                            Err(ended) => Err(ended),
+                        },
+                        read => read,
+                    }
+                }
                 SourceConfig::Vcard { name, path, .. } => vcard(name, path, from),
                 SourceConfig::Carddav {
                     name,

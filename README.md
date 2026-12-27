@@ -24,6 +24,22 @@ name  address                  organisation  first       last        sent  recv 
 
 (An inventory holds no display names, so the name column is empty here.)
 
+## Sign in instead of a password
+
+Where a JMAP server takes tokens of an identity provider, give the source these in place of `user` and `password` (both together are refused; CardDAV keeps its password):
+
+```toml
+url = "https://mail.example.org"
+issuer = "https://id.example.org"
+client = "a-client-id"               # of a public client with the device grant
+# session = "session.json"           # else the one file the tools share
+# scopes = ["openid", "email", "profile", "offline_access"]
+```
+
+`crmc sign-in` (`--source NAME` for another than the first) shows an address and a code and waits; `crmc sign-out` ends it. The other commands and `crmc mcp` never start a sign-in: they say which command to run. One sign-in serves `cmlc`, `crmc` and `calc` when they name the same server, issuer and client; with another server give each its own `session`.
+
+The sign-in gives the full rights of the person at that server, to change and send too. Only the program restricts itself to reading. Whoever can read the session file can do all of that until the sign-in is ended at the provider or runs out, so it is worth as much as a password.
+
 ## Commands
 
 | Command | Answer |
@@ -50,7 +66,7 @@ Everywhere: `--json` for a versioned shape (`"version": 1`), `--config FILE`, `-
 | `inventory` | a file written by `cmli survey` (SQLite, opened read only): headers of an old mailbox. No names. Drafts, junk and trash are left out |
 | `jmap` | a mail server: mail headers (never a body), calendar events with every past occurrence of recurring ones (expanded here, by `calz`), address book cards. Through the shared client [`cmll`](https://git.corbet.ch/corbet-mail/cmll) in its read-only mode. Drafts, junk and trash are left out |
 
-For `jmap`: `url` (https; plain http to this machine only), `user`, `password` as `env:NAME` or `file:PATH` (never the password itself), and `accounts`, the names of the accounts to read.
+For `jmap`: `url` (https; plain http to this machine only), `user`, `password` as `env:NAME` or `file:PATH` (never the password itself), and `accounts`, the names of the accounts to read. In place of `user` and `password`: a sign-in (above).
 
 | Source kind | Address books |
 |---|---|

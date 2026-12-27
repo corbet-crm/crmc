@@ -194,7 +194,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cmll"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-mail/cmll.git?rev=d92e4ed41294987993d2684aa472c97665670497#d92e4ed41294987993d2684aa472c97665670497"
+source = "git+https://git.corbet.ch/corbet-mail/cmll.git?rev=ce69c9a3ddb1cf1d1cb3c4f40778ff9f0e16dab1#ce69c9a3ddb1cf1d1cb3c4f40778ff9f0e16dab1"
 dependencies = [
  "base64",
  "httpdate",
@@ -299,7 +299,7 @@ dependencies = [
 [[package]]
 name = "crml"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-crm/crml.git?rev=e89ee066c3ad907b09738e6ab3c8bb27bdedc76e#e89ee066c3ad907b09738e6ab3c8bb27bdedc76e"
+source = "git+https://git.corbet.ch/corbet-crm/crml.git?rev=6723a0ce9feb64f4e14b948474a214581ae03d00#6723a0ce9feb64f4e14b948474a214581ae03d00"
 dependencies = [
  "base64",
  "encoding_rs",
@@ -918,9 +918,9 @@ dependencies = [
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.112"
+version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98498feb02bb59e43915480cf71e8e2f2fa2e787c29705f563aab7b4a7916263"
+checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
 ]
@@ -1431,9 +1431,9 @@ dependencies = [
 
 [[package]]
 name = "ureq-proto"
-version = "0.7.3"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c52bf72dd94070b2931265ffa590a5a6db92a6878e1795ce0c5591196edb0704"
+checksum = "cab9375d563e483ef4fa1268fbd7c0fefc0e39598920872e1e7eff4f05210b57"
 dependencies = [
  "base64",
  "http",

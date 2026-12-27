@@ -10,6 +10,7 @@ pub use jmap::{Unplaced, secret};
 
 use crate::config::SourceConfig;
 use crate::error::{Error, Result};
+use crate::signin::Access;
 use crml::Input;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -47,10 +48,17 @@ impl Source {
                 url,
                 user,
                 password,
+                provider,
                 accounts,
                 ..
             } => Source::Jmap(
-                Box::new(jmap::Jmap::new(name, url, user, password, accounts, zone)),
+                Box::new(jmap::Jmap::new(
+                    name,
+                    url,
+                    Access::new(user.as_deref(), password.as_deref(), provider.as_ref()),
+                    accounts,
+                    zone,
+                )),
                 name.clone(),
             ),
         })

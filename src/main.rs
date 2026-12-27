@@ -10,6 +10,7 @@ mod books;
 mod config;
 mod error;
 mod mcp;
+mod signin;
 mod source;
 mod text;
 
@@ -89,6 +90,17 @@ enum Command {
     },
     /// Serve the same questions over MCP on standard input and output.
     Mcp,
+    /// Sign in at the identity provider of a source: shows an address and a code, and waits.
+    SignIn {
+        /// The source; else the first that has a provider.
+        #[arg(long)]
+        source: Option<String>,
+    },
+    /// End that sign-in, at the provider and on this machine.
+    SignOut {
+        #[arg(long)]
+        source: Option<String>,
+    },
 }
 
 fn clock() -> i64 {
@@ -106,7 +118,21 @@ fn run(cli: Cli) -> Result<ExitCode> {
     };
     let now = fixed.unwrap_or_else(clock);
     let path = config::locate(cli.config)?;
-    let mut crm = Crm::new(config::Config::read(&path)?, now)?;
+    let config = config::Config::read(&path)?;
+    match &cli.command {
+        Command::SignIn { source } => {
+            let (url, provider) = config.sign_in(source.as_deref())?;
+            signin::sign_in(url, provider)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::SignOut { source } => {
+            let (url, provider) = config.sign_in(source.as_deref())?;
+            signin::sign_out(url, provider.session.as_deref())?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        _ => {}
+    }
+    let mut crm = Crm::new(config, now)?;
     let mut answer = match cli.command {
         Command::People(q) => crm.people(&q)?,
         Command::Person { who, subjects } => crm.person(&who, subjects)?,
@@ -144,6 +170,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             }
             crm.shelf.suggestions(&crm.config, weak, offset, limit)?
         }
+        Command::SignIn { .. } | Command::SignOut { .. } => unreachable!("handled above"),
         Command::Mcp => {
             mcp::serve(
                 &mut crm,

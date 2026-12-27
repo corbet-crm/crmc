@@ -4,6 +4,7 @@
 //! `crmc.toml`: the rules and the sources.
 
 use crate::error::{Error, Result};
+use crate::signin::Provider;
 use crml::RulesConfig;
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -36,9 +37,21 @@ pub enum SourceConfig {
     Jmap {
         name: String,
         url: String,
-        user: String,
+        /// With `password`, for a server without an identity provider.
+        user: Option<String>,
         /// `env:NAME` or `file:PATH`.
-        password: String,
+        password: Option<String>,
+        /// The identity provider to sign in at (`crmc sign-in`), with `client`.
+        issuer: Option<String>,
+        /// The id this program has at the provider.
+        client: Option<String>,
+        /// The session file; else the one the tools share.
+        session: Option<PathBuf>,
+        /// The scopes asked for; else `openid email profile offline_access`.
+        scopes: Option<Vec<String>>,
+        /// What the four above come to, once checked.
+        #[serde(skip)]
+        provider: Option<Provider>,
         accounts: Vec<String>,
         #[serde(default = "max_bytes")]
         max_bytes: usize,
@@ -124,7 +137,35 @@ pub fn resolve(base: &Path, path: &Path) -> PathBuf {
     }
 }
 
+/// Resolves the file a password is read from.
+fn password_at(base: &Path, password: &mut String) -> Result<()> {
+    if let Some(file) = password.strip_prefix("file:") {
+        *password = format!("file:{}", resolve(base, Path::new(file)).display());
+    } else if !password.starts_with("env:") {
+        return Err(Error(
+            "a password is written as env:NAME or file:PATH".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl Config {
+    /// The server of `sign-in` and `sign-out`: the source named, else the first that has a provider.
+    pub fn sign_in(&self, named: Option<&str>) -> Result<(&str, &Provider)> {
+        self.source
+            .iter()
+            .filter(|s| named.is_none_or(|n| s.name() == n))
+            .find_map(|s| match s {
+                SourceConfig::Jmap {
+                    url,
+                    provider: Some(provider),
+                    ..
+                } => Some((url.as_str(), provider)),
+                _ => None,
+            })
+            .ok_or_else(|| Error("no such source with an issuer and a client".into()))
+    }
+
     pub fn read(path: &Path) -> Result<Config> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| Error(format!("the configuration cannot be read: {}", e.kind())))?;
@@ -161,14 +202,46 @@ impl Config {
                 SourceConfig::Inventory { path, .. } | SourceConfig::Vcard { path, .. } => {
                     *path = resolve(base, path);
                 }
-                SourceConfig::Jmap { password, .. } | SourceConfig::Carddav { password, .. } => {
-                    if let Some(file) = password.strip_prefix("file:") {
-                        *password = format!("file:{}", resolve(base, Path::new(file)).display());
-                    } else if !password.starts_with("env:") {
+                SourceConfig::Carddav { password, .. } => password_at(base, password)?,
+                SourceConfig::Jmap {
+                    user,
+                    password,
+                    issuer,
+                    client,
+                    session,
+                    scopes,
+                    provider,
+                    ..
+                } => {
+                    let by_password = user.is_some() || password.is_some();
+                    let by_provider = issuer.is_some()
+                        || client.is_some()
+                        || session.is_some()
+                        || scopes.is_some();
+                    if by_password && by_provider {
                         return Err(Error(
-                            "a password is written as env:NAME or file:PATH".into(),
+                            "a server takes either user and password or issuer and client, not both"
+                                .into(),
                         ));
                     }
+                    if by_provider {
+                        let (Some(issuer), Some(client)) = (issuer.take(), client.take()) else {
+                            return Err(Error("a sign-in needs both issuer and client".into()));
+                        };
+                        *provider = Some(Provider {
+                            issuer,
+                            client,
+                            session: session.take().map(|file| resolve(base, &file)),
+                            scopes: scopes.take(),
+                        });
+                        continue;
+                    }
+                    let (Some(_), Some(password)) = (user, password) else {
+                        return Err(Error(
+                            "a server needs user and password, or issuer and client".into(),
+                        ));
+                    };
+                    password_at(base, password)?;
                 }
             }
         }

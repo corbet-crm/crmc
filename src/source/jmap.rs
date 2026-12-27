@@ -9,7 +9,8 @@ mod calendar;
 pub use calendar::Unplaced;
 
 use crate::error::{Error, Result, error};
-use cmll::{AccountId, Call, Changes, Client, Login, Secret, Value, capability, mail};
+use crate::signin::Access;
+use cmll::{AccountId, Call, Changes, Client, Secret, Value, capability, mail};
 use crml::{Card, Event, Input, Mailbox, Message, Pointer, time};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -24,8 +25,7 @@ const PAGE: usize = 5000;
 pub struct Jmap {
     name: String,
     url: String,
-    user: String,
-    password: String,
+    access: Access,
     accounts: Vec<String>,
     /// The zone of times that have none.
     zone: Option<String>,
@@ -183,25 +183,18 @@ impl Jmap {
     pub fn new(
         name: &str,
         url: &str,
-        user: &str,
-        password: &str,
+        access: Access,
         accounts: &[String],
         zone: Option<&str>,
     ) -> Jmap {
         Jmap {
             name: name.to_owned(),
             url: url.to_owned(),
-            user: user.to_owned(),
-            password: password.to_owned(),
+            access,
             accounts: accounts.to_vec(),
             zone: zone.map(str::to_owned),
             live: None,
         }
-    }
-
-    fn connect(&self) -> Result<Client> {
-        let login = Login::basic(&self.url, &self.user, secret(&self.password)?);
-        Ok(Client::connect(&login).map_err(failed)?.read_only())
     }
 
     /// The events of the last read that could not be given a time.
@@ -223,10 +216,23 @@ impl Jmap {
     }
 
     /// Everything of the configured accounts as it is now, and what could not be read.
+    /// A token the server ends while it is being read is renewed and the read done once more.
     pub fn read(&mut self, now: i64) -> Result<(Input, Vec<String>)> {
+        match self.read_once(now) {
+            Err(e) if self.access.renewed(&e)? => self.read_once(now),
+            other => other,
+        }
+    }
+
+    fn read_once(&mut self, now: i64) -> Result<(Input, Vec<String>)> {
         // after a failure nothing half updated is kept: the next read starts over
         let live = match self.live.take() {
             Some(mut live) => {
+                // A client keeps the token it was made with: a sign-in makes a new one, and what
+                // was read stays. It also ends the reading once the person has signed out.
+                if self.access.is_session() {
+                    live.client = self.access.client(&self.url)?;
+                }
                 for account in &mut live.accounts {
                     self.refresh(&live.client, account, now)?;
                 }
@@ -251,11 +257,11 @@ impl Jmap {
         Ok((input, notes))
     }
 
-    fn full(&self, now: i64) -> Result<Live> {
+    fn full(&mut self, now: i64) -> Result<Live> {
         if self.accounts.is_empty() {
             return error("the source names no account");
         }
-        let client = self.connect()?;
+        let client = self.access.client(&self.url)?;
         let mut accounts = Vec::new();
         let mut notes = Vec::new();
         for (i, name) in self.accounts.iter().enumerate() {
@@ -522,14 +528,11 @@ impl Jmap {
 
     /// Subjects and event titles by the id in the pointers.
     pub fn subjects(&self, ids: &[&str]) -> Result<HashMap<String, String>> {
-        let fresh;
-        let client = match &self.live {
-            Some(live) => &live.client,
-            None => {
-                fresh = self.connect()?;
-                &fresh
-            }
+        // the pointers asked for come from a read of this question, which left its client
+        let Some(live) = &self.live else {
+            return error("the source has not been read");
         };
+        let client = &live.client;
         let mut wanted: BTreeMap<(&str, &str), Vec<String>> = BTreeMap::new();
         for pointer in ids {
             let mut parts = pointer.splitn(3, '/');
