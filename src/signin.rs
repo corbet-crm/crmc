@@ -10,7 +10,8 @@ use crate::source::secret;
 use crate::text;
 use cmll::signin::{Revocation, Session, SignIn, default_path};
 use cmll::{Client, Login};
-use std::path::PathBuf;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -28,16 +29,62 @@ pub struct Provider {
     pub scopes: Option<Vec<String>>,
     /// The name of the source, for the advice to name it.
     pub source: String,
-    /// Whether the question at hand has had its one renewal after a refusal. Every copy of these
-    /// settings shares it: the mail and the address book of a source connect on their own.
+    /// The configuration this source is in, as a full path: the advice names it, as without it
+    /// the command may read another one.
+    pub config: PathBuf,
+    /// Whether the question at hand has had its one renewal after a refusal. All sources of one
+    /// session file share it (see `config`), and so do the mail and the address book of a source,
+    /// which connect on their own.
     pub renewed: Arc<AtomicBool>,
 }
 
 impl Provider {
-    fn file(&self) -> cmll::Result<PathBuf> {
+    /// The command that signs in for this very source.
+    fn command(&self) -> String {
+        let config = shell_word(&self.config);
+        let source = shell_word(Path::new(&self.source));
+        // `=`: a name that begins with a dash would else be taken for an option
+        format!("crmc sign-in --config {config} --source={source}")
+    }
+
+    pub fn file(&self) -> cmll::Result<PathBuf> {
         match &self.session {
             Some(path) => Ok(path.clone()),
             None => default_path(),
+        }
+    }
+}
+
+/// A path or a name as one word of a command to copy into a shell: bare where that is safe, else
+/// quoted. Control characters are written as escapes (`$'...'`), so that none reaches a terminal.
+fn shell_word(word: &Path) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+=:@,%".contains(c);
+    match word.to_str() {
+        Some(text) if !text.is_empty() && text.chars().all(plain) => text.to_owned(),
+        Some(text) if !text.chars().any(char::is_control) => {
+            format!("'{}'", text.replace('\'', r"'\''"))
+        }
+        _ => {
+            let mut quoted = String::from("$'");
+            let escape = |quoted: &mut String, bytes: &[u8]| {
+                for byte in bytes {
+                    let _ = write!(quoted, "\\x{byte:02x}");
+                }
+            };
+            for chunk in word.as_os_str().as_encoded_bytes().utf8_chunks() {
+                for c in chunk.valid().chars() {
+                    match c {
+                        '\\' | '\'' => quoted.extend(['\\', c]),
+                        c if c.is_control() => {
+                            escape(&mut quoted, c.encode_utf8(&mut [0; 4]).as_bytes())
+                        }
+                        c => quoted.push(c),
+                    }
+                }
+                escape(&mut quoted, chunk.invalid());
+            }
+            quoted.push('\'');
+            quoted
         }
     }
 }
@@ -55,6 +102,9 @@ pub enum Access {
         opened: Option<Box<Session>>,
         /// The login handed out last: the one a refusal is about.
         used: Option<Box<Login>>,
+        /// Whether that login was taken before the question's renewal: another source of the same
+        /// session file may have renewed since, and then its token is the one to use.
+        older: bool,
         /// What a renewal after a refusal gave: the next connection is made with exactly this.
         next: Option<Box<Login>>,
     },
@@ -66,9 +116,9 @@ fn refused(e: &Error) -> bool {
     e.0.contains(&cmll::Error::Unauthorized { status: 401 }.to_string())
 }
 
-fn said(e: &cmll::Error, source: &str) -> Error {
+fn said(e: &cmll::Error, provider: &Provider) -> Error {
     use cmll::Error as E;
-    let command = format!("crmc sign-in --source {source}");
+    let command = provider.command();
     Error(match e {
         E::NotSignedIn | E::SignInAgain => format!("{e}: run `{command}`"),
         E::SessionFile(_) => format!(
@@ -85,6 +135,7 @@ impl Access {
                 provider: Box::new(provider.clone()),
                 opened: None,
                 used: None,
+                older: false,
                 next: None,
             },
             // the configuration has seen to it that both are there
@@ -108,6 +159,7 @@ impl Access {
                 provider,
                 opened,
                 used,
+                older,
                 next,
             } => {
                 if let Some(login) = next.take() {
@@ -121,7 +173,7 @@ impl Access {
                         .and_then(|s| s.only_for(&provider.issuer, &provider.client))
                         .map(Box::new),
                 };
-                let session = found.map_err(|e| said(&e, &provider.source))?;
+                let session = found.map_err(|e| said(&e, provider))?;
                 let login = session.login();
                 // one that has ended is forgotten: the next `sign-in` is taken up as a new one
                 if !matches!(
@@ -130,34 +182,44 @@ impl Access {
                 ) {
                     *opened = Some(session);
                 }
-                let login = login.map_err(|e| said(&e, &provider.source))?;
+                let login = login.map_err(|e| said(&e, provider))?;
                 *used = Some(Box::new(login.clone()));
+                *older = !provider.renewed.load(Ordering::Relaxed);
                 Ok(login)
             }
         }
     }
 
     /// After a failure: where the server refused the token of a sign-in, renews it, and says that
-    /// the question is worth asking once more. Once for each question and source; a server that
-    /// refuses the new token too gets no further one.
+    /// the question is worth asking once more. Once for each question and session file: a source
+    /// whose token another one has renewed meanwhile takes that one, and a server that refuses the
+    /// new token too gets no further one.
     pub fn renewed(&mut self, failure: &Error) -> Result<bool> {
         let Access::Session {
             provider,
             opened,
             used: Some(login),
+            older,
             next,
         } = self
         else {
             return Ok(false);
         };
-        if !refused(failure) || provider.renewed.load(Ordering::Relaxed) {
+        let done = provider.renewed.load(Ordering::Relaxed);
+        if !refused(failure) || done && !*older {
             return Ok(false);
         }
         let Some(session) = opened.as_ref() else {
             return Ok(false);
         };
         provider.renewed.store(true, Ordering::Relaxed);
-        let fresh = session.login_after_refusal(login);
+        *older = false;
+        let fresh = if done {
+            // what the other source renewed is in the session file
+            session.login()
+        } else {
+            session.login_after_refusal(login)
+        };
         // as in `login`: one that has ended is forgotten
         if matches!(
             fresh,
@@ -165,7 +227,7 @@ impl Access {
         ) {
             *opened = None;
         }
-        let fresh = fresh.map_err(|e| said(&e, &provider.source))?;
+        let fresh = fresh.map_err(|e| said(&e, provider))?;
         **login = fresh.clone();
         *next = Some(Box::new(fresh));
         Ok(true)
@@ -191,7 +253,7 @@ pub fn sign_in(url: &str, provider: &Provider) -> Result<()> {
         Some(own) => own.iter().map(String::as_str).collect(),
         None => SCOPES.to_vec(),
     };
-    let path = provider.file().map_err(|e| said(&e, &provider.source))?;
+    let path = provider.file().map_err(|e| said(&e, provider))?;
     let pending = SignIn::new(&provider.issuer, &provider.client, &scopes, url)
         .start(&path)
         .map_err(|e| Error(e.to_string()))?;
@@ -212,7 +274,7 @@ pub fn sign_out(url: &str, provider: &Provider) -> Result<()> {
             println!("Not signed in.");
             return Ok(());
         }
-        other => other.map_err(|e| said(&e, &provider.source))?,
+        other => other.map_err(|e| said(&e, provider))?,
     };
     // The file may be shared: the session of another program is not this one's to end.
     let Ok(session) = session.only_for(&provider.issuer, &provider.client) else {
@@ -220,7 +282,7 @@ pub fn sign_out(url: &str, provider: &Provider) -> Result<()> {
             "that session file is signed in for another issuer or client than this source's, so it is left as it is",
         );
     };
-    let outcome = session.sign_out().map_err(|e| said(&e, &provider.source))?;
+    let outcome = session.sign_out().map_err(|e| said(&e, provider))?;
     match outcome {
         Revocation::Revoked => println!("Signed out."),
         Revocation::NotOffered => println!(
@@ -232,4 +294,29 @@ pub fn sign_out(url: &str, provider: &Provider) -> Result<()> {
         ),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_word_of_the_advice_is_one_word_and_holds_no_control_character() {
+        use std::os::unix::ffi::OsStrExt as _;
+        assert_eq!(shell_word(Path::new("/a/crmc.toml")), "/a/crmc.toml");
+        for odd in [
+            "/a b/it's $HOME `x`.toml".as_bytes(),
+            b"",
+            b"a\nb\x1b[31m'\\\xc2\x9b\xff",
+        ] {
+            let word = shell_word(Path::new(std::ffi::OsStr::from_bytes(odd)));
+            assert!(!word.chars().any(char::is_control), "{word:?}");
+            // `$'...'` is what bash reads; not every `sh` does
+            let out = std::process::Command::new("bash")
+                .args(["-c", &format!("printf %s {word}")])
+                .output()
+                .unwrap();
+            assert_eq!(out.stdout, odd, "{word}");
+        }
+    }
 }

@@ -24,6 +24,8 @@ struct State {
     ended: bool,
     /// How often the token endpoint was asked.
     asked: u32,
+    /// How often a sign-in was started at the device endpoint.
+    started: u32,
     /// The person the provider names: `ONE` when empty.
     person: &'static str,
     /// The person the accepted token was given for.
@@ -36,6 +38,11 @@ struct State {
     rejected: u32,
     /// The token ends at the moment subjects are asked for.
     ends_at_subjects: bool,
+    /// The mail server refuses every request for subjects, and nothing else.
+    refuses_subjects: bool,
+    /// Every read of mail gives a message of its own, so that two sources have one each.
+    distinct: bool,
+    mails: u32,
     /// The mail server fails at everything.
     down: bool,
 }
@@ -90,11 +97,14 @@ fn answer(state: &mut State, base: &str, path: &str, auth: &str, sent: &[u8]) ->
                    "token_endpoint": format!("{base}/token"),
                    "revocation_endpoint": format!("{base}/revoke")}),
         ),
-        "/device" => (
-            200,
-            json!({"device_code": "d", "user_code": "ABCD-EFGH",
-                   "verification_uri": format!("{base}/verify"), "expires_in": 60, "interval": 1}),
-        ),
+        "/device" => {
+            state.started += 1;
+            (
+                200,
+                json!({"device_code": "d", "user_code": "ABCD-EFGH",
+                       "verification_uri": format!("{base}/verify"), "expires_in": 60, "interval": 1}),
+            )
+        }
         "/token" => {
             state.asked += 1;
             if state.ended {
@@ -150,6 +160,10 @@ fn answer(state: &mut State, base: &str, path: &str, auth: &str, sent: &[u8]) ->
                     .as_array()
                     .is_some_and(|p| p.iter().any(|p| p == "subject"))
             };
+            if state.refuses_subjects && calls.iter().any(subjects) {
+                state.rejected += 1;
+                return (401, json!({}));
+            }
             if state.ends_at_subjects && calls.iter().any(subjects) {
                 state.ends_at_subjects = false;
                 state.accepted.clear();
@@ -160,7 +174,14 @@ fn answer(state: &mut State, base: &str, path: &str, auth: &str, sent: &[u8]) ->
                 .iter()
                 .map(|call| {
                     let name = call[0].as_str().unwrap();
-                    json!([name, method(holder, name, &call[1]), call[2]])
+                    let mut answer = method(holder, name, &call[1]);
+                    if state.distinct && name == "Email/get" {
+                        for mail in answer["list"].as_array_mut().unwrap() {
+                            state.mails += 1;
+                            mail["messageId"] = json!([format!("m-{}", state.mails)]);
+                        }
+                    }
+                    json!([name, answer, call[2]])
                 })
                 .collect();
             (
@@ -235,6 +256,14 @@ fn crmc(dir: &Path) -> Command {
     command
 }
 
+fn advice(dir: &Path) -> String {
+    let config = dir.join("crmc.toml");
+    format!(
+        "run `crmc sign-in --config {} --source=live`",
+        config.display()
+    )
+}
+
 fn run(dir: &Path, command: &str) -> (bool, String) {
     let out = crmc(dir).arg(command).output().unwrap();
     let said = [out.stdout, out.stderr].concat();
@@ -288,12 +317,13 @@ fn a_person_signs_in_and_a_running_server_keeps_up() {
 
     for tool in ["books", "people"] {
         let (failed, said) = server.ask(tool);
-        assert!(
-            failed && said.contains("run `crmc sign-in --source live`"),
-            "{said}"
-        );
+        assert!(failed && said.contains(&advice(&dir.0)), "{said}");
     }
-    assert_eq!(fake.state().asked, 0, "nothing starts a sign-in by itself");
+    let asked = {
+        let state = fake.state();
+        (state.started, state.asked)
+    };
+    assert_eq!(asked, (0, 0), "nothing starts a sign-in by itself");
 
     let (ok, said) = run(&dir.0, "sign-in");
     assert!(
@@ -318,10 +348,7 @@ fn a_person_signs_in_and_a_running_server_keeps_up() {
     fake.state().accepted.clear();
     fake.state().ended = true;
     let (failed, said) = server.ask("people");
-    assert!(
-        failed && said.contains("run `crmc sign-in --source live`"),
-        "{said}"
-    );
+    assert!(failed && said.contains(&advice(&dir.0)), "{said}");
     assert!(
         !said.contains("refresh-") && !said.contains("access-"),
         "{said}"
@@ -335,11 +362,66 @@ fn a_person_signs_in_and_a_running_server_keeps_up() {
     assert!(run(&dir.0, "sign-out").0);
     for tool in ["people", "books"] {
         let (failed, said) = server.ask(tool);
-        assert!(
-            failed && said.contains("run `crmc sign-in --source live`"),
-            "{said}"
-        );
+        assert!(failed && said.contains(&advice(&dir.0)), "{said}");
     }
+    // the two `sign-in` commands above, and never the server
+    assert_eq!(fake.state().started, 2);
+}
+
+#[test]
+fn the_advised_command_signs_in_from_anywhere() {
+    let fake = Fake::start();
+    let dir = Dir::new("advice of 'mine' $HOME");
+    configure(&dir.0, &fake.url, &provider(&fake.url));
+    let config = dir.0.join("crmc.toml");
+    let renamed = std::fs::read_to_string(&config)
+        .unwrap()
+        .replace("\"live\"", "\"-my 'live' mail; false\"");
+    std::fs::write(&config, renamed).unwrap();
+    // named from the folder it is in, followed from another one
+    let out = Command::new(env!("CARGO_BIN_EXE_crmc"))
+        .current_dir(&dir.0)
+        .args(["--config", "crmc.toml", "books"])
+        .output()
+        .unwrap();
+    let said = String::from_utf8(out.stderr).unwrap();
+    let command = said.split('`').find(|part| part.starts_with("crmc "));
+    let command = command.unwrap_or_else(|| panic!("no command: {said}"));
+    let programs = Path::new(env!("CARGO_BIN_EXE_crmc")).parent().unwrap();
+    let out = Command::new("/bin/sh")
+        .args(["-c", command])
+        .current_dir("/")
+        .env("PATH", programs)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{command}: {out:?}");
+    assert!(dir.0.join("state/session.json").exists());
+}
+
+#[test]
+fn a_proposal_that_needs_a_sign_in_leaves_no_file_behind() {
+    let fake = Fake::start();
+    let dir = Dir::new("plan-signin");
+    configure(&dir.0, &fake.url, &provider(&fake.url));
+    let file = dir.0.join("plan.json");
+    let plan = || {
+        let out = crmc(&dir.0).args(["plan", "--out"]).arg(&file).output();
+        let out = out.unwrap();
+        (out.status.success(), String::from_utf8(out.stderr).unwrap())
+    };
+    let (ok, said) = plan();
+    assert!(!ok && said.contains(&advice(&dir.0)), "{said}");
+    assert!(!file.exists(), "it would be in the way of the next try");
+    assert!(run(&dir.0, "sign-in").0);
+    let (ok, said) = plan();
+    assert!(ok, "{said}");
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(written.contains("Ann Example"), "{written}");
+    // and never over a file that is there
+    std::fs::write(&file, "kept").unwrap();
+    let (ok, said) = plan();
+    assert!(!ok && said.contains("could not be written"), "{said}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "kept");
 }
 
 #[test]
@@ -387,6 +469,9 @@ fn holding(name: &str) -> (Fake, Dir, Mcp) {
     configure(&dir.0, &fake.url, &provider(&fake.url));
     assert!(run(&dir.0, "sign-in").0);
     let mut server = Mcp::start(&dir.0);
+    // the joined cards first: what is held of them must not outlive the person either
+    let (failed, said) = server.ask_with("card", json!({"who": "ann@example.org"}));
+    assert!(!failed && said.contains("Ann Example"), "{said}");
     for tool in ["books", "people"] {
         let (failed, said) = server.ask(tool);
         assert!(!failed, "{said}");
@@ -396,16 +481,17 @@ fn holding(name: &str) -> (Fake, Dir, Mcp) {
     (fake, dir, server)
 }
 
-/// Every way to what is held: an error each, with nothing of the first person.
+/// Every way to what is held: an error each, with nothing of the first person. `card` is asked
+/// first: the other questions would read anew and so hide cards that stayed joined.
 fn nothing_of_the_first(server: &mut Mcp) {
     for (tool, arguments) in [
+        ("card", json!({"who": "ann@example.org"})),
         ("people", json!({})),
         (
             "person",
             json!({"who": "ann@example.org", "subjects": true}),
         ),
         ("books", json!({})),
-        ("card", json!({"who": "ann@example.org"})),
         ("suggestions", json!({})),
     ] {
         let (failed, said) = server.ask_with(tool, arguments);
@@ -419,9 +505,9 @@ fn nothing_of_the_first(server: &mut Mcp) {
 /// The second person is answered with their own account and nothing of the first.
 fn the_second(server: &mut Mcp) {
     for (tool, arguments) in [
+        ("card", json!({"who": "bo@example.org"})),
         ("people", json!({})),
         ("person", json!({"who": "bo@example.org", "subjects": true})),
-        ("card", json!({"who": "bo@example.org"})),
     ] {
         let (failed, said) = server.ask_with(tool, arguments);
         assert!(
@@ -444,6 +530,11 @@ fn nothing_held_is_answered_once_another_person_has_signed_in() {
     fake.state().person = OTHER;
     assert!(run(&dir.0, "sign-in").0);
     the_second(&mut server);
+
+    let (fake, _dir, mut server) = holding("ended-between");
+    fake.state().accepted.clear();
+    fake.state().ended = true;
+    nothing_of_the_first(&mut server);
 }
 
 #[test]
@@ -472,7 +563,7 @@ fn a_later_source_is_asked_when_an_earlier_one_fails() {
     assert!(run(&dir.0, "sign-out").0);
     let (failed, said) = server.ask("people");
     assert!(
-        failed && said.contains("run `crmc sign-in --source live`") && !said.contains("ann@"),
+        failed && said.contains(&advice(&dir.0)) && !said.contains("ann@"),
         "{said}"
     );
     // it was asked, so it has forgotten the ended session and takes up the next one
@@ -528,10 +619,7 @@ fn a_session_ended_at_a_renewal_is_forgotten() {
         fake.state().accepted.clear();
         fake.state().ended = true;
         let (failed, said) = server.ask(tool);
-        assert!(
-            failed && said.contains("run `crmc sign-in --source live`"),
-            "{said}"
-        );
+        assert!(failed && said.contains(&advice(&dir.0)), "{said}");
         fake.state().ended = false;
         fake.state().person = OTHER;
         assert!(run(&dir.0, "sign-in").0);
@@ -541,14 +629,20 @@ fn a_session_ended_at_a_renewal_is_forgotten() {
 }
 
 #[test]
-fn a_token_that_ends_before_the_subjects_is_renewed() {
+fn a_token_refused_for_the_subjects_is_renewed_once() {
     let (fake, _dir, mut server) = holding("subjects");
+    let subjects = json!({"who": "ann@example.org", "subjects": true});
     fake.state().ends_at_subjects = true;
-    let (failed, said) = server.ask_with(
-        "person",
-        json!({"who": "ann@example.org", "subjects": true}),
-    );
+    let before = fake.state().asked;
+    let (failed, said) = server.ask_with("person", subjects.clone());
     assert!(!failed && said.contains("to Ann Example"), "{said}");
+    assert_eq!(fake.state().asked, before + 1);
+    // refused again with the new token: one renewal, then the error
+    fake.state().refuses_subjects = true;
+    let before = fake.state().asked;
+    let (failed, said) = server.ask_with("person", subjects);
+    assert!(failed && said.contains("401"), "{said}");
+    assert_eq!(fake.state().asked, before + 1);
 }
 
 #[test]
@@ -561,4 +655,43 @@ fn books_are_asked_with_the_login_of_this_question() {
     let (failed, said) = server.ask("books");
     assert!(!failed, "{said}");
     assert_eq!(fake.state().rejected, 0, "no client with an old token");
+}
+
+#[test]
+fn two_sources_of_one_session_file_renew_once_in_a_question() {
+    let fake = Fake::start();
+    fake.state().distinct = true;
+    let dir = Dir::new("one-session");
+    let source = |name: &str| {
+        format!(
+            "[[source]]\nkind = \"jmap\"\nname = \"{name}\"\nurl = \"{}\"\naccounts = [\"someone@example.org\"]\n{}\n",
+            fake.url,
+            provider(&fake.url)
+        )
+    };
+    let config = source("one") + &source("two");
+    std::fs::write(dir.0.join("crmc.toml"), config).unwrap();
+    let out = crmc(&dir.0).args(["sign-in", "--source=one"]).output();
+    assert!(out.unwrap().status.success());
+    let mut server = Mcp::start(&dir.0);
+    assert!(!server.ask("people").0);
+
+    // the token ends between what the first source reads and its subjects: the second takes the
+    // token the first has renewed
+    fake.state().ends_at_subjects = true;
+    let before = fake.state().asked;
+    let subjects = json!({"who": "ann@example.org", "subjects": true});
+    let (failed, said) = server.ask_with("person", subjects);
+    assert!(!failed, "{said}");
+    assert_eq!(said.matches("to Ann Example").count(), 2, "{said}");
+    assert_eq!(fake.state().asked, before + 1);
+
+    // and where every token is refused, one renewal serves both
+    fake.state().refuses = true;
+    for tool in ["people", "books", "check"] {
+        let before = fake.state().asked;
+        let (_, said) = server.ask(tool);
+        assert!(said.contains("401"), "{tool}: {said}");
+        assert_eq!(fake.state().asked, before + 1, "{tool}");
+    }
 }

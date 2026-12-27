@@ -795,9 +795,15 @@ impl Shelf {
         Ok(answer)
     }
 
-    /// The whole proposed book as JSON text, one person at a time. Nothing is written to a server.
-    pub fn write(&mut self, config: &Config, out: &mut impl Write) -> Result<()> {
-        self.joined(config)?;
+    /// Builds the proposal that [`Shelf::write`] writes, so that a failure to read the books (a
+    /// missing sign-in) is known before any file is made for it.
+    pub fn propose(&mut self, config: &Config) -> Result<()> {
+        self.joined(config).map(drop)
+    }
+
+    /// The whole proposed book as JSON text, one person at a time, as [`Shelf::propose`] built it.
+    /// Nothing is written to a server.
+    pub fn write(&self, out: &mut impl Write) -> Result<()> {
         let proposed = &self.joined.as_ref().expect("just built").proposed;
         let written =
             |e: std::io::Error| Error(format!("the proposal could not be written: {}", e.kind()));

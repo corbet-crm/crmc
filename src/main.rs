@@ -157,6 +157,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
             if let Some(path) = out {
                 // it holds every card: for the owner only, and never over a file that is there
                 use std::os::unix::fs::OpenOptionsExt as _;
+                // first, so that a failure leaves no empty file in the way of the next try
+                crm.shelf.propose(&crm.config)?;
                 let file = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -165,8 +167,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     .map_err(|e| {
                         Error(format!("the proposal could not be written: {}", e.kind()))
                     })?;
-                crm.shelf
-                    .write(&crm.config, &mut std::io::BufWriter::new(file))?;
+                crm.shelf.write(&mut std::io::BufWriter::new(file))?;
             }
             crm.shelf.suggestions(&crm.config, weak, offset, limit)?
         }

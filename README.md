@@ -4,7 +4,7 @@
 **Security and dependencies:** watched by Renovate (with OSV vulnerability alerts); an update is merged only when its tests pass. See the [security policy](SECURITY.md).
 <!-- ccid:security:end -->
 
-The command line of the CRM family (the `c` letter): who your people are, when you last had contact, whom you have lost touch with, and one view over your address books. It only reads: nothing is changed at any server, no model is involved. The one file it writes besides `plan --out` is the session file of a sign-in (below). The rules live in [`crml`](https://git.corbet.ch/corbet-crm/crml).
+The command line of the CRM family (the `c` letter): who your people are, when you last had contact, whom you have lost touch with, and one view over your address books. It only reads your mail, calendar and address books: none of that data is changed at any server, and no model is involved. The one file it writes besides `plan --out` is the session file of a sign-in (below). The rules live in [`crml`](https://git.corbet.ch/corbet-crm/crml).
 
 ## First example
 

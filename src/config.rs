@@ -7,8 +7,10 @@ use crate::error::{Error, Result};
 use crate::signin::Provider;
 use crml::RulesConfig;
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -197,6 +199,10 @@ impl Config {
             return Err(Error("every source needs a name of its own".into()));
         }
         let base = path.parent().unwrap_or(Path::new("."));
+        // for the advice, which may be followed from another folder than this one
+        let full = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        // one for each session file
+        let mut renewals = HashMap::<PathBuf, Arc<AtomicBool>>::new();
         for source in &mut config.source {
             let named = source.name().to_owned();
             match source {
@@ -229,14 +235,21 @@ impl Config {
                         let (Some(issuer), Some(client)) = (issuer.take(), client.take()) else {
                             return Err(Error("a sign-in needs both issuer and client".into()));
                         };
-                        *provider = Some(Box::new(Provider {
+                        let mut own = Provider {
                             issuer,
                             client,
                             session: session.take().map(|file| resolve(base, &file)),
                             scopes: scopes.take(),
                             source: named,
+                            config: full.clone(),
                             renewed: Default::default(),
-                        }));
+                        };
+                        // without a path the source says so when it is asked
+                        if let Ok(file) = own.file() {
+                            let file = std::path::absolute(&file).unwrap_or(file);
+                            own.renewed = renewals.entry(file).or_default().clone();
+                        }
+                        *provider = Some(Box::new(own));
                         continue;
                     }
                     let (Some(_), Some(password)) = (user, password) else {
