@@ -3,12 +3,13 @@
 
 //! The questions and their answers as JSON with a versioned shape; the command line and MCP give the same.
 
-use crate::config::Config;
+use crate::config::{Config, SourceConfig};
 use crate::error::{Error, Result};
 use crate::source::Source;
 use crml::{Book, Direction, Input, Kind, LeftOut, Person, Reason, Rules, time};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::Ordering;
 
 /// The version of the JSON shapes. It changes when a field changes its meaning or goes away.
 pub const VERSION: u32 = 1;
@@ -75,11 +76,34 @@ impl Crm {
         })
     }
 
+    /// A new question begins: each source may renew a refused token once again. A program that asks
+    /// only one question has no need of it.
+    pub fn begin(&self) {
+        for source in &self.config.source {
+            if let SourceConfig::Jmap {
+                provider: Some(provider),
+                ..
+            } = source
+            {
+                provider.renewed.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Every source as it is now. One that fails fails the answer: half the mail would give wrong dates.
     fn book(&mut self) -> Result<Book> {
         let mut input = Input::default();
+        // Every source is asked, also after one has failed: only so does one that was signed out,
+        // or signed in by another person, get to say it, and forget what it holds.
+        let mut failed = Vec::new();
         for s in &mut self.sources {
-            input.extend(s.read(self.now)?.input);
+            match s.read(self.now) {
+                Ok(read) => input.extend(read.input),
+                Err(e) => failed.push(e.0),
+            }
+        }
+        if !failed.is_empty() {
+            return Err(Error(failed.join("; ")));
         }
         Ok(Book::build(input, &self.rules, self.now))
     }
@@ -276,22 +300,22 @@ impl Crm {
     }
 
     /// Read at the sources, now.
-    fn subjects<'a>(&'a self, p: &'a Person) -> Result<HashMap<(&'a str, &'a str), String>> {
+    fn subjects<'a>(&mut self, p: &'a Person) -> Result<HashMap<(&'a str, &'a str), String>> {
         let mut all = HashMap::new();
-        for s in &self.sources {
-            let ids: Vec<&str> = p
+        for s in &mut self.sources {
+            let (name, ids): (Vec<&'a str>, Vec<&'a str>) = p
                 .timeline
                 .iter()
                 .filter(|i| i.pointer.source == s.name())
-                .map(|i| i.pointer.id.as_str())
-                .collect();
+                .map(|i| (i.pointer.source.as_str(), i.pointer.id.as_str()))
+                .unzip();
             if ids.is_empty() {
                 continue;
             }
             let found = s.subjects(&ids)?;
             for id in ids {
                 if let Some(subject) = found.get(id) {
-                    all.insert((s.name(), id), subject.clone());
+                    all.insert((name[0], id), subject.clone());
                 }
             }
         }

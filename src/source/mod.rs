@@ -55,7 +55,7 @@ impl Source {
                 Box::new(jmap::Jmap::new(
                     name,
                     url,
-                    Access::new(user.as_deref(), password.as_deref(), provider.as_ref()),
+                    Access::new(user.as_deref(), password.as_deref(), provider.as_deref()),
                     accounts,
                     zone,
                 )),
@@ -124,7 +124,7 @@ impl Source {
     }
 
     /// Subjects and event titles by the id in the source's pointers.
-    pub fn subjects(&self, ids: &[&str]) -> Result<HashMap<String, String>> {
+    pub fn subjects(&mut self, ids: &[&str]) -> Result<HashMap<String, String>> {
         let found = match self {
             Source::Inventory { path, .. } => inventory::subjects(path, ids),
             Source::Jmap(server, _) => server.subjects(ids),

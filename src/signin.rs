@@ -10,7 +10,9 @@ use crate::source::secret;
 use crate::text;
 use cmll::signin::{Revocation, Session, SignIn, default_path};
 use cmll::{Client, Login};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// `offline_access` is what providers give a refresh token for; `email` and `profile` are what a
 /// server commonly finds the person's account by.
@@ -24,6 +26,11 @@ pub struct Provider {
     /// The session file; else the one the tools share.
     pub session: Option<PathBuf>,
     pub scopes: Option<Vec<String>>,
+    /// The name of the source, for the advice to name it.
+    pub source: String,
+    /// Whether the question at hand has had its one renewal after a refusal. Every copy of these
+    /// settings shares it: the mail and the address book of a source connect on their own.
+    pub renewed: Arc<AtomicBool>,
 }
 
 impl Provider {
@@ -43,11 +50,13 @@ pub enum Access {
         password: String,
     },
     Session {
-        provider: Provider,
+        provider: Box<Provider>,
         /// Kept while it holds: it refuses a file that another person has signed in since.
         opened: Option<Box<Session>>,
         /// The login handed out last: the one a refusal is about.
         used: Option<Box<Login>>,
+        /// What a renewal after a refusal gave: the next connection is made with exactly this.
+        next: Option<Box<Login>>,
     },
 }
 
@@ -57,12 +66,13 @@ fn refused(e: &Error) -> bool {
     e.0.contains(&cmll::Error::Unauthorized { status: 401 }.to_string())
 }
 
-fn said(e: &cmll::Error) -> Error {
+fn said(e: &cmll::Error, source: &str) -> Error {
     use cmll::Error as E;
+    let command = format!("crmc sign-in --source {source}");
     Error(match e {
-        E::NotSignedIn | E::SignInAgain => format!("{e}: run `crmc sign-in`"),
+        E::NotSignedIn | E::SignInAgain => format!("{e}: run `{command}`"),
         E::SessionFile(_) => format!(
-            "{e}: run `crmc sign-in` (one session file serves the tools that name the same server, issuer and client; others need a `session` of their own)"
+            "{e}: run `{command}` (one session file serves the tools that name the same server, issuer and client; others need a `session` of their own)"
         ),
         _ => e.to_string(),
     })
@@ -72,9 +82,10 @@ impl Access {
     pub fn new(user: Option<&str>, password: Option<&str>, provider: Option<&Provider>) -> Access {
         match provider {
             Some(provider) => Access::Session {
-                provider: provider.clone(),
+                provider: Box::new(provider.clone()),
                 opened: None,
                 used: None,
+                next: None,
             },
             // the configuration has seen to it that both are there
             None => Access::Password {
@@ -97,7 +108,11 @@ impl Access {
                 provider,
                 opened,
                 used,
+                next,
             } => {
+                if let Some(login) = next.take() {
+                    return Ok(*login);
+                }
                 let found = match opened.take() {
                     Some(session) => Ok(session),
                     None => provider
@@ -106,7 +121,7 @@ impl Access {
                         .and_then(|s| s.only_for(&provider.issuer, &provider.client))
                         .map(Box::new),
                 };
-                let session = found.map_err(|e| said(&e))?;
+                let session = found.map_err(|e| said(&e, &provider.source))?;
                 let login = session.login();
                 // one that has ended is forgotten: the next `sign-in` is taken up as a new one
                 if !matches!(
@@ -115,7 +130,7 @@ impl Access {
                 ) {
                     *opened = Some(session);
                 }
-                let login = login.map_err(|e| said(&e))?;
+                let login = login.map_err(|e| said(&e, &provider.source))?;
                 *used = Some(Box::new(login.clone()));
                 Ok(login)
             }
@@ -123,20 +138,36 @@ impl Access {
     }
 
     /// After a failure: where the server refused the token of a sign-in, renews it, and says that
-    /// the question is worth asking once more.
+    /// the question is worth asking once more. Once for each question and source; a server that
+    /// refuses the new token too gets no further one.
     pub fn renewed(&mut self, failure: &Error) -> Result<bool> {
         let Access::Session {
-            opened: Some(session),
+            provider,
+            opened,
             used: Some(login),
-            ..
+            next,
         } = self
         else {
             return Ok(false);
         };
-        if !refused(failure) {
+        if !refused(failure) || provider.renewed.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        **login = session.login_after_refusal(login).map_err(|e| said(&e))?;
+        let Some(session) = opened.as_ref() else {
+            return Ok(false);
+        };
+        provider.renewed.store(true, Ordering::Relaxed);
+        let fresh = session.login_after_refusal(login);
+        // as in `login`: one that has ended is forgotten
+        if matches!(
+            fresh,
+            Err(cmll::Error::NotSignedIn | cmll::Error::SignInAgain)
+        ) {
+            *opened = None;
+        }
+        let fresh = fresh.map_err(|e| said(&e, &provider.source))?;
+        **login = fresh.clone();
+        *next = Some(Box::new(fresh));
         Ok(true)
     }
 
@@ -160,7 +191,7 @@ pub fn sign_in(url: &str, provider: &Provider) -> Result<()> {
         Some(own) => own.iter().map(String::as_str).collect(),
         None => SCOPES.to_vec(),
     };
-    let path = provider.file().map_err(|e| said(&e))?;
+    let path = provider.file().map_err(|e| said(&e, &provider.source))?;
     let pending = SignIn::new(&provider.issuer, &provider.client, &scopes, url)
         .start(&path)
         .map_err(|e| Error(e.to_string()))?;
@@ -174,18 +205,22 @@ pub fn sign_in(url: &str, provider: &Provider) -> Result<()> {
     Ok(())
 }
 
-pub fn sign_out(url: &str, session: Option<&Path>) -> Result<()> {
-    let path = match session {
-        Some(path) => Ok(path.to_owned()),
-        None => default_path(),
-    };
-    let outcome = match path.and_then(|path| Session::open(&path, url)) {
+pub fn sign_out(url: &str, provider: &Provider) -> Result<()> {
+    let open = provider.file().and_then(|path| Session::open(&path, url));
+    let session = match open {
         Err(cmll::Error::NotSignedIn) => {
             println!("Not signed in.");
             return Ok(());
         }
-        other => other.and_then(Session::sign_out).map_err(|e| said(&e))?,
+        other => other.map_err(|e| said(&e, &provider.source))?,
     };
+    // The file may be shared: the session of another program is not this one's to end.
+    let Ok(session) = session.only_for(&provider.issuer, &provider.client) else {
+        return crate::error::error(
+            "that session file is signed in for another issuer or client than this source's, so it is left as it is",
+        );
+    };
+    let outcome = session.sign_out().map_err(|e| said(&e, &provider.source))?;
     match outcome {
         Revocation::Revoked => println!("Signed out."),
         Revocation::NotOffered => println!(

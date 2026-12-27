@@ -303,10 +303,6 @@ fn jmap(
     } = from;
     let failed = |e: &dyn std::fmt::Display| Error(format!("source {name}: {e}"));
     let owner = Owner::Person(PersonId::from(derived_id("owner", "", "")));
-    // before anything kept is handed on: nothing is answered after `sign-out`
-    if access.is_session() {
-        access.login(url).map_err(|e| failed(&e))?;
-    }
     let mut held = Held::default();
     let mut without_contacts = Vec::new();
     let mut units = old.units;
@@ -317,15 +313,28 @@ fn jmap(
             format!("{name}:{account}")
         };
         let mut old = before(&mut units, &key);
+        // A client keeps the token it was made with: behind a sign-in each question makes a new
+        // one, which also asks who is signed in before anything held is handed on.
+        let session = access.is_session();
         if let Some(unit) = old.take_if(|u| {
-            u.fits(left) && matches!(&u.watch, Watch::Jmap(book, state) if book.state().is_ok_and(|now| now == *state))
+            !session && u.fits(left) && matches!(&u.watch, Watch::Jmap(book, state) if book.state().is_ok_and(|now| now == *state))
         }) {
             left = left.less(unit.used);
             held.units.push(unit);
             continue;
         }
-        let server = match old.map(|u| u.watch) {
-            Some(Watch::Jmap(book, _)) if book.state().is_ok() => book,
+        let kept = match old.as_mut().filter(|_| !session) {
+            Some(u) => match std::mem::replace(&mut u.watch, Watch::Unset) {
+                Watch::Jmap(book, _) if book.state().is_ok() => Some(book),
+                other => {
+                    u.watch = other;
+                    None
+                }
+            },
+            None => None,
+        };
+        let server = match kept {
+            Some(book) => book,
             _ => {
                 let client = access.client(url).map_err(|e| failed(&e))?;
                 let id = client.account(account).map_err(|e| failed(&e))?;
@@ -342,9 +351,17 @@ fn jmap(
                 Box::new(JmapBook::new(client, url, account, owner).map_err(|e| failed(&e))?)
             }
         };
-        *changed = true;
         // the state before reading: what changes meanwhile is read the next time
         let state = server.state().map_err(|e| failed(&e))?;
+        if let Some(mut unit) = old.take_if(|u| {
+            session && u.fits(left) && matches!(&u.watch, Watch::Jmap(_, seen) if *seen == state)
+        }) {
+            unit.watch = Watch::Jmap(server, state);
+            left = left.less(unit.used);
+            held.units.push(unit);
+            continue;
+        }
+        *changed = true;
         let identity = server.identity().to_owned();
         let mut unit = Unit::new(key, identity, Watch::Unset, left);
         let mut page = PageRequest::first(500);
@@ -545,7 +562,7 @@ impl Shelf {
                     ..
                 } => {
                     let access = self.access.entry(name.clone()).or_insert_with(|| {
-                        Access::new(user.as_deref(), password.as_deref(), provider.as_ref())
+                        Access::new(user.as_deref(), password.as_deref(), provider.as_deref())
                     });
                     let left = from.left;
                     match jmap(name, url, access, accounts, from) {

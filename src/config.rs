@@ -51,7 +51,7 @@ pub enum SourceConfig {
         scopes: Option<Vec<String>>,
         /// What the four above come to, once checked.
         #[serde(skip)]
-        provider: Option<Provider>,
+        provider: Option<Box<Provider>>,
         accounts: Vec<String>,
         #[serde(default = "max_bytes")]
         max_bytes: usize,
@@ -160,7 +160,7 @@ impl Config {
                     url,
                     provider: Some(provider),
                     ..
-                } => Some((url.as_str(), provider)),
+                } => Some((url.as_str(), &**provider)),
                 _ => None,
             })
             .ok_or_else(|| Error("no such source with an issuer and a client".into()))
@@ -198,6 +198,7 @@ impl Config {
         }
         let base = path.parent().unwrap_or(Path::new("."));
         for source in &mut config.source {
+            let named = source.name().to_owned();
             match source {
                 SourceConfig::Inventory { path, .. } | SourceConfig::Vcard { path, .. } => {
                     *path = resolve(base, path);
@@ -228,12 +229,14 @@ impl Config {
                         let (Some(issuer), Some(client)) = (issuer.take(), client.take()) else {
                             return Err(Error("a sign-in needs both issuer and client".into()));
                         };
-                        *provider = Some(Provider {
+                        *provider = Some(Box::new(Provider {
                             issuer,
                             client,
                             session: session.take().map(|file| resolve(base, &file)),
                             scopes: scopes.take(),
-                        });
+                            source: named,
+                            renewed: Default::default(),
+                        }));
                         continue;
                     }
                     let (Some(_), Some(password)) = (user, password) else {

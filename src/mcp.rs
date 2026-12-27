@@ -126,6 +126,7 @@ fn call(crm: &mut Crm, name: &str, args: &Value) -> Result<Value> {
         return Err(Error("there is no such tool".into()));
     };
     checked(&tool["inputSchema"], args)?;
+    crm.begin();
     let string = |key: &str| args[key].as_str().map(str::to_owned);
     Ok(match name {
         "people" => {

@@ -4,7 +4,7 @@
 **Security and dependencies:** watched by Renovate (with OSV vulnerability alerts); an update is merged only when its tests pass. See the [security policy](SECURITY.md).
 <!-- ccid:security:end -->
 
-The command line of the CRM family (the `c` letter): who your people are, when you last had contact, whom you have lost touch with, and one view over your address books. It only reads: nothing is stored, nothing is changed anywhere, no model is involved. The rules live in [`crml`](https://git.corbet.ch/corbet-crm/crml).
+The command line of the CRM family (the `c` letter): who your people are, when you last had contact, whom you have lost touch with, and one view over your address books. It only reads: nothing is changed at any server, no model is involved. The one file it writes besides `plan --out` is the session file of a sign-in (below). The rules live in [`crml`](https://git.corbet.ch/corbet-crm/crml).
 
 ## First example
 
@@ -36,7 +36,7 @@ client = "a-client-id"               # of a public client with the device grant
 # scopes = ["openid", "email", "profile", "offline_access"]
 ```
 
-`crmc sign-in` (`--source NAME` for another than the first) shows an address and a code and waits; `crmc sign-out` ends it. The other commands and `crmc mcp` never start a sign-in: they say which command to run. One sign-in serves `cmlc`, `crmc` and `calc` when they name the same server, issuer and client; with another server give each its own `session`.
+`crmc sign-in` (`--source NAME` for another than the first) shows an address and a code, waits, and writes the session file; a renewal writes it again. `crmc sign-out` removes it and asks the provider to take the token back, which a provider may not offer or may fail to do: it then says to end the session there. `sign-in` and `sign-out` ignore `--json`. The other commands and `crmc mcp` never start a sign-in: they say which command to run. One sign-in serves `cmlc`, `crmc` and `calc` when they name the same server, issuer and client; with another server give each its own `session`.
 
 The sign-in gives the full rights of the person at that server, to change and send too. Only the program restricts itself to reading. Whoever can read the session file can do all of that until the sign-in is ended at the provider or runs out, so it is worth as much as a password.
 
@@ -55,7 +55,7 @@ The sign-in gives the full rights of the person at that server, to change and se
 | `crmc plan [--out FILE] [--weak] [--offset N] [--limit N]` | the proposed joined book and the pairs left apart, each with the reason; with `--weak` the joins that rest on little (same name and telephone number) instead. `--out` writes it to a new file for its owner only. Nothing is written to a server |
 | `crmc mcp` | the same questions for agents, over MCP on standard input and output (tools `people`, `person`, `orgs`, `duplicates`, `books`, `card` with `originals`, `suggestions` with `weak`, `check`) |
 
-Everywhere: `--json` for a versioned shape (`"version": 1`), `--config FILE`, `--now YYYY-MM-DD` to answer as of a day.
+Every question: `--json` for a versioned shape (`"version": 1`), `--config FILE`, `--now YYYY-MM-DD` to answer as of a day.
 
 ## Configuration
 
@@ -100,7 +100,7 @@ For `jmap`: `url` (https; plain http to this machine only), `user`, `password` a
 
 Trash is left out, the owner's own sent mail included, so that an answer does not change on the day a server empties it.
 
-A command reads every source anew. `crmc mcp` keeps what it has read in memory while it runs, never on disk, and asks only for what changed: of the address books a vCard file, a CardDAV book or a mail account is read again only when it changed (cards are held as their text); a mail server by the changes since the last read (one request per account when there are none; when it cannot say what changed, that part is read again, and a calendar with any change is read again as a whole), an inventory file when its size, time or inode (or that of its write-ahead log) differ. When a mail or inventory source cannot be read, the questions about people and contact have no answer (`check` says why); the address book answers go on without the source and say so.
+A command reads every source anew. `crmc mcp` keeps what it has read in memory while it runs, never on disk (behind a sign-in, only for the person it was read for), and asks only for what changed: of the address books a vCard file, a CardDAV book or a mail account is read again only when it changed (cards are held as their text); a mail server by the changes since the last read (one request per account when there are none; when it cannot say what changed, that part is read again, and a calendar with any change is read again as a whole), an inventory file when its size, time or inode (or that of its write-ahead log) differ. When a mail or inventory source cannot be read, the questions about people and contact have no answer (`check` says why); the address book answers go on without the source and say so.
 
 ## The rules
 

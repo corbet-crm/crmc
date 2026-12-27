@@ -527,7 +527,21 @@ impl Jmap {
     }
 
     /// Subjects and event titles by the id in the pointers.
-    pub fn subjects(&self, ids: &[&str]) -> Result<HashMap<String, String>> {
+    /// A token the server ends meanwhile is renewed as in [`Jmap::read`].
+    pub fn subjects(&mut self, ids: &[&str]) -> Result<HashMap<String, String>> {
+        match self.subjects_once(ids) {
+            Err(e) if self.access.renewed(&e)? => {
+                let client = self.access.client(&self.url)?;
+                if let Some(live) = &mut self.live {
+                    live.client = client;
+                }
+                self.subjects_once(ids)
+            }
+            other => other,
+        }
+    }
+
+    fn subjects_once(&self, ids: &[&str]) -> Result<HashMap<String, String>> {
         // the pointers asked for come from a read of this question, which left its client
         let Some(live) = &self.live else {
             return error("the source has not been read");

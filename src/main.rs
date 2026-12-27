@@ -127,7 +127,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         }
         Command::SignOut { source } => {
             let (url, provider) = config.sign_in(source.as_deref())?;
-            signin::sign_out(url, provider.session.as_deref())?;
+            signin::sign_out(url, provider)?;
             return Ok(ExitCode::SUCCESS);
         }
         _ => {}
