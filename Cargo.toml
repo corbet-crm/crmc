@@ -11,6 +11,8 @@ readme = "README.md"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 cmll = { git = "https://git.corbet.ch/corbet-mail/cmll.git", rev = "4c554a55d944c9ae1801dbb67e089aa0adf92f19" }
 calz = { git = "https://git.corbet.ch/corbet-cal/calz.git", rev = "07ec0c6dfaa159050c7ff8ab1049e9919c93e853" }
+# Only for its feature: the zones built in, for systems that have none installed.
+jiff = { version = "1", features = ["tzdb-bundle-always"] }
 crmb = { git = "https://git.corbet.ch/corbet-crm/crmb.git", rev = "a86a8ddaeeda55dbb78c8bd63527619058ff833c" }
 crmg = { git = "https://git.corbet.ch/corbet-crm/crmg.git", rev = "43b3399dd8342f571be7d943a15e485f09ced123" }
 crml = { git = "https://git.corbet.ch/corbet-crm/crml.git", rev = "e89ee066c3ad907b09738e6ab3c8bb27bdedc76e" }
