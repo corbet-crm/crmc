@@ -548,11 +548,14 @@ impl Crm {
         let org_names = org_names(&book);
         let mut all: Vec<Row> = Vec::new();
         for p in &book.persons {
-            let received_only = q.include != Include::Written
+            // Only a seeded person can be unknown to the owner. Mail sent to many counts as written; being one
+            // of many guests does not make a person known.
+            let seeded = p.timeline.iter().any(|i| i.pointer.source.is_empty());
+            let received_only = seeded
                 && !p
                     .timeline
                     .iter()
-                    .any(|i| !i.pointer.source.is_empty() && i.direction != Direction::Received);
+                    .any(|i| !i.pointer.source.is_empty() && i.direction == Direction::Sent);
             if q.include == Include::ReceivedOnly && !received_only {
                 continue;
             }

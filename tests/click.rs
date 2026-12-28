@@ -1375,6 +1375,95 @@ fn person_card_id_does_not_leak_other_card_sharing_address() {
     assert!(!ann_addrs.contains(&"bob@firm.example"), "{ann}");
 }
 
+/// The book was cut before Bob's card: Ann's id must still not show the person who has it.
+#[test]
+fn person_card_id_does_not_leak_a_card_that_the_cap_left_out() {
+    let url = fake_with(|object| match object {
+        "Email" => vec![
+            mail("m-bob", "2026-12-05T09:00:00Z", ME, "bob@firm.example"),
+            mail(
+                "m-shared",
+                "2026-12-06T09:00:00Z",
+                ME,
+                "shared@firm.example",
+            ),
+        ],
+        "ContactCard" => {
+            let birth = json!({"kind": "birth", "date": {"month": 8, "day": 1}});
+            vec![
+                card("a-card", "Zoe Other", &["zoe@firm.example"], birth.clone()),
+                card(
+                    "bob-card",
+                    "Bob Private",
+                    &["bob@firm.example", "shared@firm.example"],
+                    birth,
+                ),
+            ]
+        }
+        _ => Vec::new(),
+    });
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("card-leak-capped-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("ann.vcf"),
+        "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:ann-uid\r\nFN:Ann Example\r\nEMAIL:shared@firm.example\r\nEND:VCARD\r\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crmc.toml"),
+        format!(
+            "zone = \"Europe/Zurich\"\n[rules]\nown = [\"{ME}\"]\n\
+             [[source]]\nname = \"live\"\nkind = \"jmap\"\nurl = \"{url}\"\n\
+             user = \"{ME}\"\npassword = \"env:PATH\"\naccounts = [\"{ME}\"]\nmax_cards = 1\n\
+             [[source]]\nname = \"vcf\"\nkind = \"vcard\"\npath = \"ann.vcf\"\n"
+        ),
+    )
+    .unwrap();
+    let server = Server(dir);
+    let ann = server.get("card", json!({"who": "Ann Example"}));
+    let refused = server.refused("person", json!({"who": ann["card_id"]}));
+    assert!(refused.contains("no person matches"), "{refused}");
+    assert!(refused.contains("not everything was read"), "{refused}");
+}
+
+/// Being one of many guests makes nobody known, also when they have written.
+#[test]
+fn a_sender_met_only_in_a_large_meeting_stays_received_only() {
+    const WRITER: &str = "writer@firm.example";
+    let server = Server::with(
+        "large-meeting-sender",
+        "Europe/Zurich",
+        |object| match object {
+            "Email" => vec![mail("m-in", "2026-10-01T09:00:00Z", WRITER, ME)],
+            "CalendarEvent" => {
+                let mut guests = json!({"o": {"calendarAddress": format!("mailto:{ME}"),
+                    "roles": {"owner": true}, "participationStatus": "accepted"},
+                    "w": {"calendarAddress": format!("mailto:{WRITER}"),
+                    "participationStatus": "accepted"}});
+                for i in 1..=21 {
+                    guests[format!("g{i}")] = json!({"participationStatus": "accepted",
+                        "calendarAddress": format!("mailto:g{i}@firm.example")});
+                }
+                vec![event(
+                    "all-hands",
+                    "2026-11-02T14:00:00",
+                    json!({"participants": guests}),
+                )]
+            }
+            _ => Vec::new(),
+        },
+    );
+    let only = server.get(
+        "people",
+        json!({"include": "received_only", "find": WRITER}),
+    );
+    assert_eq!(only["total"], 1, "{only}");
+    let all = server.get("people", json!({"include": "all", "find": WRITER}));
+    assert_eq!(all["people"][0]["written"], false, "{all}");
+}
+
 #[test]
 fn person_by_card_ids_reports_incomplete_when_capped() {
     let url = fake_with(|object| match object {

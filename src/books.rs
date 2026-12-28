@@ -974,11 +974,14 @@ impl Shelf {
         })
     }
 
-    /// True if `person` holds an address or card UID assigned to a different card in the joined book.
+    /// True if `person` holds an address or card UID assigned to a different card in the joined book, or a card
+    /// that a cut book does not hold.
     pub fn belongs_to_other(&mut self, config: &Config, at: usize, person: &crml::Person) -> bool {
         let Some(joined) = self.joined.as_mut() else {
             return false;
         };
+        // a book that was cut does not know whose the cards are that it lacks: those are nobody's here
+        let cut = self.incomplete.is_some();
         let index = joined.index(config.country.as_deref());
         if person.addresses.iter().any(|a| {
             index
@@ -996,12 +999,13 @@ impl Shelf {
                 .sources(at)
                 .any(|(_, _, card)| card["uid"].as_str() == Some(uid));
             !owned
-                && (0..proposed.len()).any(|other| {
-                    other != at
-                        && proposed
-                            .sources(other)
-                            .any(|(_, _, card)| card["uid"].as_str() == Some(uid))
-                })
+                && (cut
+                    || (0..proposed.len()).any(|other| {
+                        other != at
+                            && proposed
+                                .sources(other)
+                                .any(|(_, _, card)| card["uid"].as_str() == Some(uid))
+                    }))
         })
     }
 
