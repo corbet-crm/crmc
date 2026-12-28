@@ -3,6 +3,7 @@
 
 //! The questions and their answers as JSON with a versioned shape; the command line and MCP give the same.
 
+use crate::books::CardLookup;
 use crate::config::{Config, SourceConfig};
 use crate::error::{Error, Result};
 use crate::source::Source;
@@ -298,22 +299,18 @@ impl<'a> Row<'a> {
             received: 0,
             meetings: 0,
         };
-        for i in p.timeline.iter().filter(|i| within.holds(view.instant(i))) {
-            match row.direction(i) {
+        for i in p
+            .timeline
+            .iter()
+            .filter(|i| !i.pointer.source.is_empty() && within.holds(view.instant(i)))
+        {
+            match i.direction {
                 Direction::Sent => row.sent += 1,
                 Direction::Received => row.received += 1,
                 Direction::Met => row.meetings += 1,
             }
         }
         row
-    }
-
-    fn direction(&self, i: &Interaction) -> Direction {
-        if self.received_only {
-            Direction::Received
-        } else {
-            i.direction
-        }
     }
 
     fn contacts(&self) -> usize {
@@ -324,7 +321,7 @@ impl<'a> Row<'a> {
         self.p
             .timeline
             .iter()
-            .find(|i| self.direction(i) == direction && i.when.is_some())
+            .find(|i| !i.pointer.source.is_empty() && i.direction == direction && i.when.is_some())
     }
 }
 
@@ -498,43 +495,68 @@ impl Crm {
             .transpose()?;
         let within = Within::new(&clock, q.after.as_deref(), q.before.as_deref(), now)?;
         let input = self.input()?;
-        // the same rules over the senders, as if they had been written to
-        let senders = (q.include != Include::Written && !q.left_out)
-            .then(|| Book::build(turned(&input, &self.rules), &self.rules, now));
-        let book = Book::build(input, &self.rules, now);
         if q.left_out {
+            let book = Book::build(input, &self.rules, now);
             return Ok(self.said(left_out(&book, q.find.as_deref(), q.page)));
         }
-        let view = self.view();
-        let mut org_names = org_names(&book);
-        let mut all: Vec<Row> = Vec::new();
-        if q.include != Include::ReceivedOnly {
-            all.extend(
-                book.persons
-                    .iter()
-                    .map(|p| Row::new(p, false, &view, within)),
-            );
-        }
-        if let Some(senders) = &senders {
-            for (domain, name) in self::org_names(senders) {
-                org_names.entry(domain).or_insert(name);
-            }
-            let written: HashSet<&str> = book
+        let book = if q.include == Include::Written {
+            Book::build(input, &self.rules, now)
+        } else {
+            // Seed received-only senders back into the real book so their sent mass mail still counts.
+            let senders = Book::build(turned(&input, &self.rules), &self.rules, now);
+            let base = Book::build(input.clone(), &self.rules, now);
+            let known: HashSet<&str> = base
                 .persons
                 .iter()
                 .flat_map(|p| p.addresses.iter().map(|a| a.address.as_str()))
                 .collect();
-            all.extend(
-                senders
-                    .persons
+            let extra: Vec<String> = senders
+                .persons
+                .iter()
+                .filter(|p| {
+                    !p.addresses
+                        .iter()
+                        .any(|a| known.contains(a.address.as_str()))
+                })
+                .filter_map(|p| p.addresses.first().map(|a| a.address.clone()))
+                .collect();
+            if extra.is_empty() {
+                base
+            } else {
+                let mut seeded = input;
+                for (i, addr) in extra.iter().enumerate() {
+                    seeded.messages.push(Message {
+                        pointer: Pointer {
+                            source: String::new(),
+                            id: format!("seed/{i}"),
+                            message_id: None,
+                        },
+                        date: None,
+                        from: Vec::new(),
+                        recipients: vec![Mailbox::new(None, addr)],
+                        sent: true,
+                        list_id: None,
+                        list_unsubscribe: false,
+                        precedence: None,
+                        auto_submitted: None,
+                    });
+                }
+                Book::build(seeded, &self.rules, now)
+            }
+        };
+        let view = self.view();
+        let org_names = org_names(&book);
+        let mut all: Vec<Row> = Vec::new();
+        for p in &book.persons {
+            let received_only = q.include != Include::Written
+                && !p
+                    .timeline
                     .iter()
-                    .filter(|p| {
-                        !p.addresses
-                            .iter()
-                            .any(|a| written.contains(a.address.as_str()))
-                    })
-                    .map(|p| Row::new(p, true, &view, within)),
-            );
+                    .any(|i| !i.pointer.source.is_empty() && i.direction != Direction::Received);
+            if q.include == Include::ReceivedOnly && !received_only {
+                continue;
+            }
+            all.push(Row::new(p, received_only, &view, within));
         }
         let has = |text: &Option<String>, needle: &str| {
             text.as_deref()
@@ -597,59 +619,68 @@ impl Crm {
     }
 
     /// Those of the persons that the needles name: each needle on its own, any of them.
-    fn named<'a>(&mut self, book: &'a Book, needles: &[String]) -> Result<Vec<&'a Person>> {
-        let several = needles.len() > 1;
+    fn named<'a>(&mut self, book: &'a Book, resolved: &[(String, CardLookup)]) -> Vec<&'a Person> {
+        let several = resolved.len() > 1;
         let mut found: BTreeMap<&str, &Person> = BTreeMap::new();
-        for needle in needles {
-            // a card id stands for the addresses of that card
-            let card = self.shelf.addresses_of(&self.config, needle)?;
-            let matching = |test: &dyn Fn(&Person) -> bool| -> Vec<&'a Person> {
-                book.persons.iter().filter(|p| test(p)).collect()
-            };
-            let mut here = matching(&|p| {
-                p.addresses
+        for (needle, lookup) in resolved {
+            let here = match lookup {
+                CardLookup::Missing => Vec::new(),
+                CardLookup::Found { at, mail } => book
+                    .persons
                     .iter()
-                    .any(|a| a.address == *needle || card.contains(&a.address))
-            });
-            let domain = !needle.contains(['@', ' ']) && needle.contains('.');
-            if here.is_empty() && card.is_empty() && domain {
-                let sub = format!(".{needle}");
-                here = matching(&|p| {
-                    p.addresses.iter().any(|a| {
-                        a.address
-                            .split_once('@')
-                            .is_some_and(|(_, d)| d == needle || d.ends_with(&sub))
+                    .filter(|p| {
+                        !mail.is_empty()
+                            && p.addresses.iter().any(|a| mail.contains(&a.address))
+                            && !self.shelf.belongs_to_other(&self.config, *at, p)
                     })
-                });
-            }
-            // in a list only whole addresses and domains match by address, never a substring
-            let by_address = !several;
-            let by_name = !needle.contains('@') && !domain;
-            if here.is_empty() && card.is_empty() && (by_address || by_name) {
-                let words: Vec<&str> = needle
-                    .split(|c: char| !c.is_alphanumeric())
-                    .filter(|w| !w.is_empty())
-                    .collect();
-                here = matching(&|p| {
-                    (by_address
-                        && p.addresses
-                            .iter()
-                            .any(|a| a.address.contains(needle.as_str())))
-                        || (by_name
-                            && !words.is_empty()
-                            && p.name.as_deref().is_some_and(|n| {
-                                let n = n.to_lowercase();
-                                let name_words: Vec<&str> = n
-                                    .split(|c: char| !c.is_alphanumeric())
-                                    .filter(|w| !w.is_empty())
-                                    .collect();
-                                words.iter().all(|w| name_words.contains(w))
-                            }))
-                });
-            }
+                    .collect(),
+                CardLookup::NotId => {
+                    let matching = |test: &dyn Fn(&Person) -> bool| -> Vec<&'a Person> {
+                        book.persons.iter().filter(|p| test(p)).collect()
+                    };
+                    let mut here = matching(&|p| p.addresses.iter().any(|a| a.address == *needle));
+                    let domain = !needle.contains(['@', ' ']) && needle.contains('.');
+                    if here.is_empty() && domain {
+                        let sub = format!(".{needle}");
+                        here = matching(&|p| {
+                            p.addresses.iter().any(|a| {
+                                a.address
+                                    .split_once('@')
+                                    .is_some_and(|(_, d)| d == needle || d.ends_with(&sub))
+                            })
+                        });
+                    }
+                    // in a list only whole addresses and domains match by address, never a substring
+                    let by_address = !several;
+                    let by_name = !needle.contains('@') && !domain;
+                    if here.is_empty() && (by_address || by_name) {
+                        let words: Vec<&str> = needle
+                            .split(|c: char| !c.is_alphanumeric())
+                            .filter(|w| !w.is_empty())
+                            .collect();
+                        here = matching(&|p| {
+                            (by_address
+                                && p.addresses
+                                    .iter()
+                                    .any(|a| a.address.contains(needle.as_str())))
+                                || (by_name
+                                    && !words.is_empty()
+                                    && p.name.as_deref().is_some_and(|n| {
+                                        let n = n.to_lowercase();
+                                        let name_words: Vec<&str> = n
+                                            .split(|c: char| !c.is_alphanumeric())
+                                            .filter(|w| !w.is_empty())
+                                            .collect();
+                                        words.iter().all(|w| name_words.contains(w))
+                                    }))
+                        });
+                    }
+                    here
+                }
+            };
             found.extend(here.into_iter().map(|p| (p.id.as_str(), p)));
         }
-        Ok(found.into_values().collect())
+        found.into_values().collect()
     }
 
     /// One person, the tallies and a page of the timeline.
@@ -659,14 +690,48 @@ impl Crm {
         }
         let clock = Clock::new(self.config.zone.as_deref());
         let within = Within::new(&clock, q.after.as_deref(), q.before.as_deref(), self.now)?;
-        let needles: Vec<String> = q
+        let raw_needles: Vec<&str> = q
             .who
             .iter()
-            .map(|w| w.trim().to_lowercase())
+            .map(|w| w.trim())
             .filter(|w| !w.is_empty())
             .collect();
-        if needles.is_empty() {
+        if raw_needles.is_empty() {
             return Err(Error("name a person in `who`".into()));
+        }
+        let mut resolved = Vec::with_capacity(raw_needles.len());
+        let mut used_shelf = false;
+        for raw in raw_needles {
+            let lookup = self.shelf.card_lookup(&self.config, raw)?;
+            used_shelf |= !matches!(lookup, CardLookup::NotId);
+            resolved.push((raw.to_lowercase(), lookup));
+        }
+        let incomplete = used_shelf
+            .then(|| self.shelf.incomplete().cloned())
+            .flatten();
+        let unread = if incomplete.is_some() {
+            " (not everything was read: see books)"
+        } else {
+            ""
+        };
+        let any_matchable = resolved.iter().any(|(_, l)| {
+            !matches!(l, CardLookup::Missing)
+                && !matches!(l, CardLookup::Found { mail, .. } if mail.is_empty())
+        });
+        if !any_matchable {
+            if resolved
+                .iter()
+                .all(|(_, l)| matches!(l, CardLookup::Found { .. }))
+            {
+                return Err(Error(format!(
+                    "no person matches: this card has no mail address of its own{unread}"
+                )));
+            }
+            return Err(Error(format!(
+                "no person matches{unread}: only those the owner wrote to or met are people, received mail alone \
+                 creates nobody. For others search the mail (cmlc `search` with `with`), or list them \
+                 with `people` and include=received_only."
+            )));
         }
         let input = self.input()?;
         let now = self.now;
@@ -680,13 +745,13 @@ impl Crm {
         let book = Book::build(input, &self.rules, now);
         let view = self.view();
         let org_names = org_names(&book);
-        let found = self.named(&book, &needles)?;
+        let found = self.named(&book, &resolved);
         let p = match found.as_slice() {
             [] => {
                 let rule = book
                     .left_out
                     .iter()
-                    .find(|l| needles.contains(&l.address))
+                    .find(|l| resolved.iter().any(|(n, _)| n == &l.address))
                     .map(|l| {
                         format!(
                             " That address is left out by the rule `{}`.",
@@ -694,7 +759,7 @@ impl Crm {
                         )
                     });
                 return Err(Error(format!(
-                    "no person matches: only those the owner wrote to or met are people, received mail alone \
+                    "no person matches{unread}: only those the owner wrote to or met are people, received mail alone \
                      creates nobody.{} For others search the mail (cmlc `search` with `with`), or list them \
                      with `people` and include=received_only.",
                     rule.unwrap_or_default()
@@ -713,6 +778,9 @@ impl Crm {
                 let mut answer =
                     json!({"version": VERSION, "answer": "candidates", "people": rows});
                 q.page.told(&mut answer, shown.len(), several.len());
+                if let Some(gaps) = incomplete {
+                    answer["incomplete"] = gaps;
+                }
                 return Ok(self.said(answer));
             }
         };
@@ -787,6 +855,9 @@ impl Crm {
             .collect();
         let mut answer = json!({"version": VERSION, "answer": "person", "person": person});
         q.page.told(&mut answer, shown.len(), wanted.len());
+        if let Some(gaps) = incomplete {
+            answer["incomplete"] = gaps;
+        }
         Ok(self.said(answer))
     }
 
@@ -987,8 +1058,8 @@ fn row(view: &View, row: &Row, org_names: &BTreeMap<String, String>, now: i64) -
         "address": p.addresses.first().map(|a| &a.address),
         "organisation": p.organisation,
         "organisation_name": org_name(p, org_names),
-        "first": p.timeline.iter().rev().find(|i| i.when == p.first).and_then(|i| view.written(i)).or_else(|| p.first.map(|s| view.clock.time(s))),
-        "last": p.timeline.iter().find(|i| i.when == p.last).and_then(|i| view.written(i)).or_else(|| p.last.map(|s| view.clock.time(s))),
+        "first": p.timeline.iter().rev().find(|i| !i.pointer.source.is_empty() && i.when == p.first).and_then(|i| view.written(i)).or_else(|| p.first.map(|s| view.clock.time(s))),
+        "last": p.timeline.iter().find(|i| !i.pointer.source.is_empty() && i.when == p.last).and_then(|i| view.written(i)).or_else(|| p.last.map(|s| view.clock.time(s))),
         "last_sent": row.latest(Direction::Sent).and_then(|i| view.written(i)),
         "last_received": row.latest(Direction::Received).and_then(|i| view.written(i)),
         "sent": row.sent,

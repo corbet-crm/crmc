@@ -271,11 +271,17 @@ fn person(p: &Value) -> String {
     out.push('\n');
     let timeline = list(&p["timeline"])
         .map(|i| {
+            let open = opened(&i["open"]);
+            let open = if open.is_empty() {
+                format!("{}:{}", text(&i["source"]), text(&i["id"]))
+            } else {
+                open
+            };
             vec![
                 text(&i["date"]),
                 text(&i["kind"]),
                 text(&i["direction"]),
-                opened(&i["open"]),
+                open,
                 text(&i["subject"]),
             ]
         })
@@ -449,22 +455,32 @@ fn body(answer: &Value) -> String {
                 .collect(),
         ),
         Some("check") => check(answer),
-        Some("anniversaries") => table(
-            &["date", "kind", "years", "name", "card"],
-            list(&answer["from_cards"])
-                .flat_map(|c| {
-                    list(&c["anniversaries"]).map(move |a| {
-                        vec![
-                            text(&a["next"]),
-                            text(&a["kind"]),
-                            text(&a["years"]),
-                            text(&c["name"]),
-                            text(&c["card_id"]),
-                        ]
+        Some("anniversaries") => {
+            let mut out = String::new();
+            let note = text(&answer["note"]);
+            if !note.is_empty() {
+                let _ = writeln!(out, "{note}");
+            }
+            out + &table(
+                &["date", "kind", "years", "name", "card"],
+                list(&answer["from_cards"])
+                    .flat_map(|c| {
+                        list(&c["anniversaries"]).map(move |a| {
+                            vec![
+                                text(&a["next"]),
+                                text(&a["kind"]),
+                                text(&a["years"]),
+                                c["name"]
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .map_or_else(String::new, quoted),
+                                text(&c["card_id"]),
+                            ]
+                        })
                     })
-                })
-                .collect(),
-        ),
+                    .collect(),
+            )
+        }
         Some("no_contact_sources") => format!(
             "{}
 ",

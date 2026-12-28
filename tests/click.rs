@@ -1296,3 +1296,558 @@ fn open_entries_accepted_by_sister_tools() {
         );
     }
 }
+
+#[test]
+fn person_card_id_does_not_leak_other_card_sharing_address() {
+    let vcard = |uid: &str, name: &str, extra: &str| {
+        format!("BEGIN:VCARD\r\nVERSION:4.0\r\nUID:{uid}\r\nFN:{name}\r\n{extra}\r\nEND:VCARD\r\n")
+    };
+    let setup = |name: &str, ann_extra: &str| -> Server {
+        let url = fake_with(|object| match object {
+            "Email" => vec![
+                mail("m-bob", "2026-12-05T09:00:00Z", ME, "bob@firm.example"),
+                mail(
+                    "m-shared",
+                    "2026-12-06T09:00:00Z",
+                    ME,
+                    "shared@firm.example",
+                ),
+                mail("m-ann", "2026-12-07T09:00:00Z", ME, "ann@firm.example"),
+            ],
+            "ContactCard" => vec![card(
+                "bob-card",
+                "Bob Private",
+                &["bob@firm.example", "shared@firm.example"],
+                json!({"kind": "birth", "date": {"month": 8, "day": 1}}),
+            )],
+            _ => Vec::new(),
+        });
+        let dir =
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("ann.vcf"),
+            vcard("ann-uid", "Ann Example", ann_extra),
+        )
+        .unwrap();
+        let config = format!(
+            "zone = \"Europe/Zurich\"\n[rules]\nown = [\"{ME}\"]\n\
+             [[source]]\nname = \"live\"\nkind = \"jmap\"\nurl = \"{url}\"\n\
+             user = \"{ME}\"\npassword = \"env:PATH\"\naccounts = [\"{ME}\"]\n\
+             [[source]]\nname = \"vcf\"\nkind = \"vcard\"\npath = \"ann.vcf\"\n"
+        );
+        std::fs::write(dir.join("crmc.toml"), config).unwrap();
+        Server(dir)
+    };
+
+    let shared_only = setup("card-leak-only", "EMAIL:shared@firm.example");
+    let cards = shared_only.get("card", json!({"who": "shared@firm.example"}));
+    assert_eq!(cards["total"], 2, "{cards}");
+    let ann_id = shared_only.get("card", json!({"who": "Ann Example"}))["card_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bob_id = shared_only.get("card", json!({"who": "Bob Private"}))["card_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(ann_id, bob_id);
+    let refused = shared_only.refused("person", json!({"who": ann_id}));
+    assert!(refused.contains("no person matches"), "{refused}");
+    let bob = shared_only.get("person", json!({"who": bob_id}));
+    let bob_addrs = each(&bob["person"]["addresses"], "address");
+    assert!(bob_addrs.contains(&"bob@firm.example"), "{bob}");
+
+    let with_own = setup(
+        "card-leak-own",
+        "EMAIL:shared@firm.example\r\nEMAIL:ann@firm.example",
+    );
+    let cards = with_own.get("card", json!({"who": "shared@firm.example"}));
+    assert_eq!(cards["total"], 2, "{cards}");
+    let ann_id = with_own.get("card", json!({"who": "Ann Example"}))["card_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ann = with_own.get("person", json!({"who": ann_id}));
+    let ann_addrs = each(&ann["person"]["addresses"], "address");
+    assert!(ann_addrs.contains(&"ann@firm.example"), "{ann}");
+    assert!(!ann_addrs.contains(&"bob@firm.example"), "{ann}");
+}
+
+#[test]
+fn person_by_card_ids_reports_incomplete_when_capped() {
+    let url = fake_with(|object| match object {
+        "Email" => vec![
+            mail("m-ann", "2026-12-05T09:00:00Z", ME, "ann@firm.example"),
+            mail("m-bob", "2026-12-06T09:00:00Z", ME, "bob@firm.example"),
+        ],
+        _ => Vec::new(),
+    });
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("card-id-capped-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cards = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:ann-u\r\nFN:Ann Example\r\nEMAIL:ann@firm.example\r\nEND:VCARD\r\n\
+                 BEGIN:VCARD\r\nVERSION:4.0\r\nUID:bob-u\r\nFN:Bob Example\r\nEMAIL:bob@firm.example\r\nEND:VCARD\r\n";
+    std::fs::write(dir.join("book.vcf"), cards).unwrap();
+    let base_config = format!(
+        "zone = \"Europe/Zurich\"\n[rules]\nown = [\"{ME}\"]\n\
+         [[source]]\nname = \"live\"\nkind = \"jmap\"\nurl = \"{url}\"\n\
+         user = \"{ME}\"\npassword = \"env:PATH\"\naccounts = [\"{ME}\"]\n\
+         [[source]]\nname = \"vcf\"\nkind = \"vcard\"\npath = \"book.vcf\"\n"
+    );
+    std::fs::write(dir.join("crmc.toml"), &base_config).unwrap();
+    let server = Server(dir);
+    let ann_id = server.get("card", json!({"who": "ann@firm.example"}))["card_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let bob_id = server.get("card", json!({"who": "bob@firm.example"}))["card_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::fs::write(
+        server.0.join("crmc.toml"),
+        format!("{base_config}max_cards = 1\n"),
+    )
+    .unwrap();
+    let answer = server.get("person", json!({"who": [ann_id, bob_id]}));
+    assert_eq!(answer["answer"], "person", "{answer}");
+    assert_eq!(answer["person"]["address"], "ann@firm.example", "{answer}");
+    assert_eq!(
+        answer["incomplete"]["caps_reached"][0]["cap"], "max_cards",
+        "{answer}"
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_crmc"))
+        .args([
+            "--config",
+            "crmc.toml",
+            "--now",
+            "2026-12-27",
+            "person",
+            &ann_id,
+            &bob_id,
+        ])
+        .current_dir(&server.0)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("incomplete"), "{text}");
+    assert!(text.contains("max_cards"), "{text}");
+}
+
+#[test]
+fn person_phone_only_card_id_does_not_read_mailboxes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mail_calls = Arc::new(AtomicUsize::new(0));
+    let seen = mail_calls.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let base = url.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut read = BufReader::new(&stream);
+            let (mut path, mut length) = (String::new(), 0);
+            loop {
+                let mut line = String::new();
+                if read.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if path.is_empty() {
+                    path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+                } else if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut sent = vec![0; length];
+            let _ = read.read_exact(&mut sent);
+            let has = json!({"urn:ietf:params:jmap:mail": {}, "urn:ietf:params:jmap:calendars": {},
+                "urn:ietf:params:jmap:contacts": {}});
+            let body = if path == "/.well-known/jmap" {
+                let mut capabilities = has.clone();
+                capabilities["urn:ietf:params:jmap:core"] = json!({});
+                json!({"capabilities": capabilities,
+                    "accounts": {"a": {"name": ME, "isPersonal": true, "isReadOnly": false,
+                        "accountCapabilities": has}},
+                    "apiUrl": format!("{base}/api/"), "downloadUrl": format!("{base}/dl/"),
+                    "uploadUrl": format!("{base}/up/"), "state": "s"})
+            } else {
+                let request: Value = serde_json::from_slice(&sent).unwrap();
+                let answers: Vec<Value> = request["methodCalls"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|c| {
+                        let name = c[0].as_str().unwrap();
+                        if name.starts_with("Mailbox/") || name.starts_with("Email/") {
+                            seen.fetch_add(1, Ordering::SeqCst);
+                        }
+                        json!([name, method(name, &c[1], |_| Vec::new()), c[2]])
+                    })
+                    .collect();
+                json!({"methodResponses": answers, "sessionState": "s"})
+            };
+            let body = body.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("phone-only-skip-mail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("book.vcf"),
+        "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:phone-u\r\nFN:Phone Only\r\nTEL:+41 44 000 00 11\r\nEND:VCARD\r\n",
+    )
+    .unwrap();
+    let config = format!(
+        "zone = \"Europe/Zurich\"\n[rules]\nown = [\"{ME}\"]\n\
+         [[source]]\nname = \"live\"\nkind = \"jmap\"\nurl = \"{url}\"\n\
+         user = \"{ME}\"\npassword = \"env:PATH\"\naccounts = [\"{ME}\"]\n\
+         [[source]]\nname = \"vcf\"\nkind = \"vcard\"\npath = \"book.vcf\"\n"
+    );
+    std::fs::write(dir.join("crmc.toml"), config).unwrap();
+    let server = Server(dir);
+    let phone_id = server.get("card", json!({"who": "Phone Only"}))["card_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    mail_calls.store(0, Ordering::SeqCst);
+    let refused = server.refused("person", json!({"who": phone_id}));
+    assert!(refused.contains("no person matches"), "{refused}");
+    assert_eq!(mail_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn cards_find_matches_component_only_name() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let base = url.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut read = BufReader::new(&stream);
+            let (mut path, mut length) = (String::new(), 0);
+            loop {
+                let mut line = String::new();
+                if read.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if path.is_empty() {
+                    path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+                } else if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut sent = vec![0; length];
+            let _ = read.read_exact(&mut sent);
+            let has = json!({"urn:ietf:params:jmap:contacts": {}});
+            let body = if path == "/.well-known/jmap" {
+                json!({"capabilities": {"urn:ietf:params:jmap:core": {}, "urn:ietf:params:jmap:contacts": {}},
+                    "accounts": {"a": {"name": ME, "isPersonal": true, "isReadOnly": false,
+                        "accountCapabilities": has}},
+                    "apiUrl": format!("{base}/api/"), "downloadUrl": format!("{base}/dl/"),
+                    "uploadUrl": format!("{base}/up/"), "state": "s"})
+            } else {
+                let request: Value = serde_json::from_slice(&sent).unwrap();
+                let card_obj = json!({
+                    "@type": "Card", "version": "1.0", "id": "anna-comp", "uid": "urn:anna-comp",
+                    "name": {"components": [
+                        {"kind": "given", "value": "Anna"},
+                        {"kind": "surname", "value": "Keller"}
+                    ]},
+                    "emails": {"e0": {"address": ANNA}},
+                    "anniversaries": {"a": {"kind": "birth", "date": {"year": 1980, "month": 1, "day": 5}}}
+                });
+                let answers: Vec<Value> = request["methodCalls"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|c| {
+                        let name = c[0].as_str().unwrap();
+                        let args = &c[1];
+                        let (_, what) = name.split_once('/').unwrap();
+                        let first =
+                            args["position"].as_u64().unwrap_or(0) == 0 && args["anchor"].is_null();
+                        let list = if what == "get" {
+                            vec![card_obj.clone()]
+                        } else {
+                            Vec::new()
+                        };
+                        let ids = if what == "query" && first {
+                            vec![json!("anna-comp")]
+                        } else {
+                            Vec::new()
+                        };
+                        json!([name, {
+                            "accountId": "a", "state": "s", "queryState": "s", "oldState": "s", "newState": "s",
+                            "list": list, "ids": ids, "notFound": [], "created": [], "updated": [], "destroyed": [],
+                            "position": args["position"].as_u64().unwrap_or(0), "total": 1,
+                            "hasMoreChanges": false, "canCalculateChanges": false
+                        }, c[2]])
+                    })
+                    .collect();
+                json!({"methodResponses": answers, "sessionState": "s"})
+            };
+            let body = body.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("comp-name-find-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = format!(
+        "zone = \"Europe/Zurich\"\n[[source]]\nname = \"live\"\nkind = \"jmap\"\nurl = \"{url}\"\n\
+         user = \"{ME}\"\npassword = \"env:PATH\"\naccounts = [\"{ME}\"]\n"
+    );
+    std::fs::write(dir.join("crmc.toml"), config).unwrap();
+    let server = Server(dir);
+    let all = server.get("cards", json!({"upcoming": "1y"}));
+    assert_eq!(each(&all["from_cards"], "name"), ["Anna Keller"], "{all}");
+    let found = server.get("cards", json!({"find": "Anna Keller", "upcoming": "1y"}));
+    assert_eq!(found["total"], 1, "{found}");
+    assert_eq!(
+        each(&found["from_cards"], "name"),
+        ["Anna Keller"],
+        "{found}"
+    );
+    let one = server.get("card", json!({"who": "Anna Keller"}));
+    assert_eq!(one["answer"], "card", "{one}");
+}
+
+#[test]
+fn people_include_all_counts_sent_mass_mail_for_replier() {
+    let server = Server::with(
+        "mass-mail-replier",
+        "Europe/Zurich",
+        |object| match object {
+            "Email" => {
+                let mut to: Vec<Value> = (1..=20)
+                    .map(|i| json!({"email": format!("r{i}@firm.example")}))
+                    .collect();
+                to.push(json!({"email": "replier@firm.example"}));
+                vec![
+                    json!({
+                        "id": "m-mass", "mailboxIds": {"s": true}, "messageId": ["m-mass@example.org"],
+                        "receivedAt": "2026-11-01T10:00:00Z", "from": [{"email": ME}],
+                        "to": to, "subject": "Mass"
+                    }),
+                    mail(
+                        "m-reply",
+                        "2026-11-02T10:00:00Z",
+                        "replier@firm.example",
+                        ME,
+                    ),
+                ]
+            }
+            _ => Vec::new(),
+        },
+    );
+    let all = server.get("people", json!({"include": "all"}));
+    let replier = all["people"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["address"] == "replier@firm.example")
+        .unwrap_or_else(|| panic!("missing replier in {all}"));
+    assert_eq!(replier["written"], true, "{replier}");
+    assert_eq!(replier["sent"], 1, "{replier}");
+    assert_eq!(replier["received"], 1, "{replier}");
+    assert_eq!(replier["last_sent"], "2026-11-01T11:00+01:00", "{replier}");
+    let recv = server.get("people", json!({"include": "received_only"}));
+    let addrs = each(&recv["people"], "address");
+    assert!(!addrs.contains(&"replier@firm.example"), "{recv}");
+    assert!(addrs.contains(&"stranger@news.example"), "{recv}");
+}
+
+#[test]
+fn multi_account_person_terminal_keeps_source_and_message_pointer() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let base = url.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut read = BufReader::new(&stream);
+            let (mut path, mut length) = (String::new(), 0);
+            loop {
+                let mut line = String::new();
+                if read.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if path.is_empty() {
+                    path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+                } else if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut sent = vec![0; length];
+            let _ = read.read_exact(&mut sent);
+            let mail_cap = json!({"urn:ietf:params:jmap:mail": {}});
+            let body = if path == "/.well-known/jmap" {
+                json!({
+                    "capabilities": {"urn:ietf:params:jmap:core": {}, "urn:ietf:params:jmap:mail": {}},
+                    "accounts": {
+                        "a": {"name": "a@example.org", "isPersonal": true, "isReadOnly": false, "accountCapabilities": mail_cap},
+                        "b": {"name": "b@example.org", "isPersonal": true, "isReadOnly": false, "accountCapabilities": mail_cap}
+                    },
+                    "apiUrl": format!("{base}/api/"), "downloadUrl": format!("{base}/dl/"),
+                    "uploadUrl": format!("{base}/up/"), "state": "s"
+                })
+            } else {
+                let request: Value = serde_json::from_slice(&sent).unwrap();
+                let answers: Vec<Value> = request["methodCalls"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|c| {
+                        let name = c[0].as_str().unwrap();
+                        let args = &c[1];
+                        let acct = args["accountId"].as_str().unwrap_or("a");
+                        let (object, what) = name.split_once('/').unwrap();
+                        let all = match object {
+                            "Mailbox" => vec![
+                                json!({"id": "s", "name": "Sent", "role": "sent"}),
+                                json!({"id": "i", "name": "Inbox", "role": "inbox"}),
+                            ],
+                            "Email" if acct == "a" => vec![json!({
+                                "id": "m1", "mailboxIds": {"s": true}, "messageId": ["a-m1@example.org"],
+                                "receivedAt": "2026-12-01T09:00:00Z", "from": [{"email": "a@example.org"}],
+                                "to": [{"email": ANNA}], "subject": "from a"
+                            })],
+                            "Email" => vec![json!({
+                                "id": "m1", "mailboxIds": {"s": true}, "messageId": ["b-m1@example.org"],
+                                "receivedAt": "2026-12-02T09:00:00Z", "from": [{"email": "b@example.org"}],
+                                "to": [{"email": ANNA}], "subject": "from b"
+                            })],
+                            _ => Vec::new(),
+                        };
+                        let first =
+                            args["position"].as_u64().unwrap_or(0) == 0 && args["anchor"].is_null();
+                        let list: Vec<Value> = match what {
+                            "get" => match args["ids"].as_array() {
+                                Some(ids) => all
+                                    .iter()
+                                    .filter(|o| ids.contains(&o["id"]))
+                                    .cloned()
+                                    .collect(),
+                                None => all.clone(),
+                            },
+                            _ => Vec::new(),
+                        };
+                        let ids: Vec<Value> = match what {
+                            "query" if first => all.iter().map(|o| o["id"].clone()).collect(),
+                            _ => Vec::new(),
+                        };
+                        json!([name, {
+                            "accountId": acct, "state": "s", "queryState": "s", "oldState": "s", "newState": "s",
+                            "list": list, "ids": ids, "notFound": [], "created": [], "updated": [], "destroyed": [],
+                            "position": args["position"].as_u64().unwrap_or(0), "total": all.len(),
+                            "hasMoreChanges": false, "canCalculateChanges": false
+                        }, c[2]])
+                    })
+                    .collect();
+                json!({"methodResponses": answers, "sessionState": "s"})
+            };
+            let body = body.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("multi-acct-text-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = format!(
+        "zone = \"Europe/Zurich\"\n[rules]\nown = [\"a@example.org\", \"b@example.org\"]\n\
+         [[source]]\nname = \"live\"\nkind = \"jmap\"\nurl = \"{url}\"\n\
+         user = \"a@example.org\"\npassword = \"env:PATH\"\n\
+         accounts = [\"a@example.org\", \"b@example.org\"]\n"
+    );
+    std::fs::write(dir.join("crmc.toml"), config).unwrap();
+    let server = Server(dir);
+    let out = Command::new(env!("CARGO_BIN_EXE_crmc"))
+        .args([
+            "--config",
+            "crmc.toml",
+            "--now",
+            "2026-12-27",
+            "person",
+            ANNA,
+            "--kind",
+            "mail",
+        ])
+        .current_dir(&server.0)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("live:email/a/m1"), "{text}");
+    assert!(text.contains("live:email/b/m1"), "{text}");
+}
+
+#[test]
+fn detached_occurrence_with_empty_recurrence_overrides_replaces_series() {
+    let server = Server::with(
+        "detached-empty-overrides",
+        "Europe/Zurich",
+        |object| match object {
+            "CalendarEvent" => vec![
+                event(
+                    "weekly-past-moved",
+                    "2026-12-22T14:00:00",
+                    json!({"uid": "ev-weekly", "recurrenceId": "2026-12-21T14:00:00",
+                           "recurrenceOverrides": {}}),
+                ),
+                event(
+                    "weekly-next-moved",
+                    "2026-12-29T14:00:00",
+                    json!({"uid": "ev-weekly", "recurrenceId": "2026-12-28T14:00:00",
+                           "recurrenceOverrides": {}}),
+                ),
+            ],
+            _ => Vec::new(),
+        },
+    );
+    let anna = server.get("person", json!({"who": ANNA, "limit": 50}));
+    assert_eq!(
+        anna["person"]["next_met"], "2026-12-29T14:00+01:00",
+        "{anna}"
+    );
+    assert_eq!(
+        anna["person"]["last_met"], "2026-12-22T14:00+01:00",
+        "{anna}"
+    );
+    let dates = each(&anna["person"]["timeline"], "date");
+    assert!(!dates.contains(&"2026-12-21T14:00+01:00"), "{anna}");
+}

@@ -168,11 +168,41 @@ pub struct Shelf {
     joined: Option<Joined>,
 }
 
+/// Outcome of looking up a raw string as a card ID in the joined book.
+pub enum CardLookup {
+    NotId,
+    Missing,
+    Found { at: usize, mail: Vec<String> },
+}
+
 /// The proposed book, built when a question needs it.
 struct Joined {
     proposed: Proposed,
     /// Mail addresses (lowercase) and telephone numbers to the people who have them.
     addresses: Option<HashMap<String, Vec<u32>>>,
+}
+
+impl Joined {
+    fn index(&mut self, country: Option<&str>) -> &HashMap<String, Vec<u32>> {
+        let proposed = &self.proposed;
+        self.addresses.get_or_insert_with(|| {
+            let mut index: HashMap<String, Vec<u32>> = HashMap::new();
+            for at in 0..proposed.len() {
+                for address in proposed
+                    .sources(at)
+                    .flat_map(|(_, _, c)| crmb::addresses(&c, country))
+                {
+                    let all = index
+                        .entry(address.as_str().to_ascii_lowercase())
+                        .or_default();
+                    if all.last() != Some(&(at as u32)) {
+                        all.push(at as u32);
+                    }
+                }
+            }
+            index
+        })
+    }
 }
 
 fn hash(card: &str) -> u64 {
@@ -910,19 +940,69 @@ impl Shelf {
         Ok(answer)
     }
 
-    /// The mail addresses of the card with this id, lowercase; none when `id` is no card id.
-    pub fn addresses_of(&mut self, config: &Config, id: &str) -> Result<Vec<String>> {
-        let Ok(id) = PersonId::parse(id) else {
-            return Ok(Vec::new());
+    /// What could not be read across the address books, if anything.
+    pub fn incomplete(&self) -> Option<&Value> {
+        self.incomplete.as_ref()
+    }
+
+    /// Looks up `raw` as a card ID, returning only mail addresses unique to that card.
+    pub fn card_lookup(&mut self, config: &Config, raw: &str) -> Result<CardLookup> {
+        let Ok(id) = PersonId::parse(raw) else {
+            return Ok(CardLookup::NotId);
         };
-        let proposed = &self.joined(config)?.proposed;
-        Ok(proposed
-            .find(id)
-            .into_iter()
-            .flat_map(|at| proposed.sources(at))
-            .flat_map(|(_, _, card)| crmb::addresses(&card, config.country.as_deref()))
+        let country = config.country.as_deref();
+        let joined = self.joined(config)?;
+        let Some(at) = joined.proposed.find(id) else {
+            return Ok(CardLookup::Missing);
+        };
+        let mut candidates: BTreeSet<String> = joined
+            .proposed
+            .sources(at)
+            .flat_map(|(_, _, card)| crmb::addresses(&card, country))
             .map(|a| a.as_str().to_ascii_lowercase())
-            .collect())
+            .filter(|a| a.contains('@'))
+            .collect();
+        let index = joined.index(country);
+        candidates.retain(|a| {
+            index
+                .get(a)
+                .is_some_and(|owners| owners.as_slice() == [at as u32])
+        });
+        Ok(CardLookup::Found {
+            at,
+            mail: candidates.into_iter().collect(),
+        })
+    }
+
+    /// True if `person` holds an address or card UID assigned to a different card in the joined book.
+    pub fn belongs_to_other(&mut self, config: &Config, at: usize, person: &crml::Person) -> bool {
+        let Some(joined) = self.joined.as_mut() else {
+            return false;
+        };
+        let index = joined.index(config.country.as_deref());
+        if person.addresses.iter().any(|a| {
+            index
+                .get(&a.address)
+                .is_some_and(|owners| !owners.contains(&(at as u32)))
+        }) {
+            return true;
+        }
+        let proposed = &joined.proposed;
+        person.cards.iter().any(|c| {
+            let Some(uid) = c.message_id.as_deref() else {
+                return false;
+            };
+            let owned = proposed
+                .sources(at)
+                .any(|(_, _, card)| card["uid"].as_str() == Some(uid));
+            !owned
+                && (0..proposed.len()).any(|other| {
+                    other != at
+                        && proposed
+                            .sources(other)
+                            .any(|(_, _, card)| card["uid"].as_str() == Some(uid))
+                })
+        })
     }
 
     /// The people with a birthday or another date in `from..=until`, the next one first.
@@ -938,10 +1018,10 @@ impl Shelf {
         let mut found: Vec<(Date, String, Value)> = Vec::new();
         for at in 0..proposed.len() {
             let card = proposed.card(at);
-            if needle
-                .as_ref()
-                .is_some_and(|n| !proposed.sources(at).any(|(_, _, c)| holds(&c, n)))
-            {
+            if needle.as_ref().is_some_and(|n| {
+                !matches_card(&card, n)
+                    && !proposed.sources(at).any(|(_, _, c)| matches_card(&c, n))
+            }) {
                 continue;
             }
             let mut dates: Vec<(Date, Value)> = crmb::entries(&card, "anniversaries")
@@ -1124,6 +1204,11 @@ fn coming(a: &Value, from: Date) -> Option<(Date, Value)> {
     Some((next, row))
 }
 
+fn matches_card(card: &Value, needle: &str) -> bool {
+    holds(card, needle)
+        || crmb::name_of(&card["name"]).is_some_and(|name| fold(&name).contains(needle))
+}
+
 /// The places of the people `who` names.
 fn find(joined: &mut Joined, country: Option<&str>, who: &str, needle: &str) -> Vec<usize> {
     let proposed = &joined.proposed;
@@ -1135,23 +1220,13 @@ fn find(joined: &mut Joined, country: Option<&str>, who: &str, needle: &str) -> 
     let cards = |at| proposed.sources(at).map(|(_, _, card)| card);
     let Some(address) = phone(who, country).or_else(|| Address::parse(who).ok()) else {
         return (0..proposed.len())
-            .filter(|&at| cards(at).any(|c| holds(&c, needle)))
+            .filter(|&at| {
+                matches_card(&proposed.card(at), needle)
+                    || cards(at).any(|c| matches_card(&c, needle))
+            })
             .collect();
     };
-    let index = joined.addresses.get_or_insert_with(|| {
-        let mut index: HashMap<String, Vec<u32>> = HashMap::new();
-        for at in 0..proposed.len() {
-            for address in cards(at).flat_map(|c| crmb::addresses(&c, country)) {
-                let all = index
-                    .entry(address.as_str().to_ascii_lowercase())
-                    .or_default();
-                if all.last() != Some(&(at as u32)) {
-                    all.push(at as u32);
-                }
-            }
-        }
-        index
-    });
+    let index = joined.index(country);
     index
         .get(&address.as_str().to_ascii_lowercase())
         .into_iter()

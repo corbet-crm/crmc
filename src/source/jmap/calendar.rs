@@ -43,10 +43,19 @@ pub struct Unplaced {
     pub uid: Option<String>,
 }
 
-fn lone_occurrence(event: &Value) -> Option<&str> {
-    let recurring = ["recurrenceRule", "recurrenceRules", "recurrenceOverrides"]
+fn is_recurring(event: &Value) -> bool {
+    ["recurrenceRule", "recurrenceRules", "recurrenceOverrides"]
         .iter()
-        .any(|k| !event[*k].is_null());
+        .any(|k| match &event[*k] {
+            Value::Null => false,
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(o) => !o.is_empty(),
+            _ => true,
+        })
+}
+
+fn lone_occurrence(event: &Value) -> Option<&str> {
+    let recurring = is_recurring(event);
     event["recurrenceId"]
         .as_str()
         .filter(|s| !recurring && !s.is_empty())
@@ -155,9 +164,7 @@ impl Jmap {
             } else {
                 BTreeSet::new()
             };
-            let repeats = ["recurrenceRule", "recurrenceRules", "recurrenceOverrides"]
-                .iter()
-                .any(|k| !stored[*k].is_null());
+            let repeats = is_recurring(stored);
             // a single event counts whenever it is; a series has no end of its own
             let to = if repeats { until } else { LAST };
             let expanded = calz::expand(members, (at(FIRST), at(to)), &floating);
