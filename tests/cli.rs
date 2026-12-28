@@ -463,7 +463,8 @@ fn mcp_refuses_what_it_does_not_understand() {
         ("people", json!({"sort": "age"}), "sort"),
         ("people", json!({"org": 1}), "org"),
         ("people", json!(["12m"]), "object"),
-        ("orgs", json!({"find": "x"}), "find"),
+        ("books", json!({"find": "x"}), "find"),
+        ("orgs", json!({"bogus": "x"}), "bogus"),
         ("person", json!({"who": "ann", "subject": true}), "subject"),
     ];
     let mut stdin = child.stdin.take().unwrap();
@@ -1023,4 +1024,30 @@ fn check_tries_every_source_and_address_books_alone_say_that_they_feed_no_contac
         .collect();
     assert_eq!(results, [("file", true), ("gone", false), ("dav", false)]);
     assert_eq!(check["ok"], false);
+}
+
+#[test]
+fn plan_refuses_zero_limit() {
+    let dir = book("plan-limit", VCARDS, &vcard("u1", "Ann Example", ""));
+    let out = dir.run(&["plan", "--limit", "0"]);
+    assert!(!out.status.success(), "{out:?}");
+}
+
+#[test]
+fn cards_find_searches_all_joined_source_cards() {
+    let cards = vcard(
+        "a",
+        "Anna Keller",
+        "N:Keller;Anna;First;;\r\nEMAIL:anna@firm.example\r\nBDAY:19800610",
+    ) + &vcard(
+        "b",
+        "Anna Keller",
+        "N:Keller;Anna;Middlebert;;\r\nEMAIL:anna@firm.example",
+    );
+    let dir = book("cards-find", VCARDS, &cards);
+    let card = dir.json(&["card", "Middlebert"]);
+    assert_eq!(card["answer"], "card", "{card}");
+    assert_eq!(card["joins_total"], 1, "{card}");
+    let found = dir.json(&["cards", "--upcoming", "1y", "--find", "Middlebert"]);
+    assert_eq!(found["total"], 1, "{found}");
 }

@@ -924,7 +924,7 @@ fn series_are_expanded_here_and_floating_times_read_in_the_zone() {
     let mut daily = event("daily", "1990-01-01T10:00:00", "old@example.net");
     daily["timeZone"] = json!("Europe/Zurich");
     daily["recurrenceRule"] = json!({"@type": "RecurrenceRule", "frequency": "daily"});
-    // half past midnight in Auckland is the day before in UTC
+    // floating time read in the configured zone (Auckland)
     let floating = event("floating", "2025-03-01T00:30:00", "far@example.net");
     let mut hourly = event("hourly", "2025-01-01T10:00:00", "never@example.net");
     hourly["recurrenceRule"] =
@@ -948,13 +948,7 @@ fn series_are_expanded_here_and_floating_times_read_in_the_zone() {
     assert!(person["last"].as_str().unwrap().starts_with("2026-05-31T"));
     assert_eq!(person["meetings"], 13_300);
     let far = server.run(&["person", "far@example.net", "--subjects"]);
-    assert!(
-        far["person"]["last"]
-            .as_str()
-            .unwrap()
-            .starts_with("2025-02-28T"),
-        "{far}"
-    );
+    assert_eq!(far["person"]["last"], "2025-03-01T00:30+13:00", "{far}");
     assert_eq!(far["person"]["timeline"][0]["subject"], "floating");
     // what cannot be placed is counted and named
     assert_eq!(far["not_placed_total"], 1, "{far}");

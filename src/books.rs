@@ -795,7 +795,7 @@ impl Shelf {
         let mut answer = json!({"answer": name, "counts": proposed.counts(), "total": total,
                "offset": offset, "note": NOTE, "from_cards": page});
         let next = offset + shown;
-        if answer["total"].as_u64().is_some_and(|t| (next as u64) < t) {
+        if shown > 0 && answer["total"].as_u64().is_some_and(|t| (next as u64) < t) {
             answer["next_offset"] = json!(next);
         }
         if let Some(gaps) = &self.incomplete {
@@ -938,7 +938,10 @@ impl Shelf {
         let mut found: Vec<(Date, String, Value)> = Vec::new();
         for at in 0..proposed.len() {
             let card = proposed.card(at);
-            if needle.as_ref().is_some_and(|n| !holds(&card, n)) {
+            if needle
+                .as_ref()
+                .is_some_and(|n| !proposed.sources(at).any(|(_, _, c)| holds(&c, n)))
+            {
                 continue;
             }
             let mut dates: Vec<(Date, Value)> = crmb::entries(&card, "anniversaries")

@@ -94,8 +94,8 @@ enum Command {
         weak: bool,
         #[arg(long, default_value_t = 0)]
         offset: usize,
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
+        limit: u32,
     },
     /// Serve the same questions over MCP on standard input and output.
     Mcp,
@@ -184,7 +184,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     })?;
                 crm.shelf.write(&mut std::io::BufWriter::new(file))?;
             }
-            crm.shelf.suggestions(&crm.config, weak, offset, limit)?
+            crm.shelf
+                .suggestions(&crm.config, weak, offset, limit as usize)?
         }
         Command::SignIn { .. } | Command::SignOut { .. } => unreachable!("handled above"),
         Command::Mcp => {

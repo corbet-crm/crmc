@@ -200,19 +200,14 @@ impl View {
 
     /// When it was, for comparing.
     fn instant(&self, i: &Interaction) -> Option<i64> {
-        let when = i.when?;
-        Some(if self.is_all_day(i) {
-            self.clock.all_day(when)
-        } else {
-            when
-        })
+        i.when
     }
 
     /// An all-day date stays a date in every zone; everything else is a time with its offset.
     fn written(&self, i: &Interaction) -> Option<String> {
         let when = i.when?;
         Some(if self.is_all_day(i) {
-            crml::time::day(when)
+            self.clock.date(when).to_string()
         } else {
             self.clock.time(when)
         })
@@ -228,15 +223,26 @@ impl View {
     }
 
     /// The arguments with which `cmlc` or `calc` open what the pointer names.
-    fn open(&self, source: &str, id: &str, uid: Option<&str>) -> Option<Value> {
+    fn open(
+        &self,
+        source: &str,
+        id: &str,
+        uid: Option<&str>,
+        recurrence_id: Option<&str>,
+    ) -> Option<Value> {
         let mut parts = id.splitn(4, '/');
         let (first, account, own, occurrence) =
             (parts.next()?, parts.next(), parts.next(), parts.next());
         match (first, account, own) {
             ("event", Some(_), Some(_)) => {
-                let mut open = json!({"family": "cal", "kind": "event", "uid": uid?});
+                let uid = uid.filter(|u| !u.is_empty())?;
+                let mut open = json!({"family": "cal", "kind": "event", "uid": uid});
                 let lone = self.lone.get(&(source.to_owned(), id.to_owned()));
-                if let Some(at) = occurrence.or(lone.map(String::as_str)) {
+                if let Some(at) = occurrence
+                    .or(recurrence_id)
+                    .or(lone.map(String::as_str))
+                    .filter(|s| !s.is_empty())
+                {
                     open["recurrence_id"] = json!(at);
                 }
                 Some(open)
@@ -294,12 +300,11 @@ impl<'a> Row<'a> {
         self.sent + self.received + self.meetings
     }
 
-    fn latest(&self, direction: Direction) -> Option<i64> {
+    fn latest(&self, direction: Direction) -> Option<&'a Interaction> {
         self.p
             .timeline
             .iter()
             .find(|i| self.direction(i) == direction && i.when.is_some())
-            .and_then(|i| i.when)
     }
 }
 
@@ -402,7 +407,12 @@ impl Crm {
                 .take(UNPLACED_NAMED)
                 .map(|(source, u)| {
                     let mut row = json!({"event": u.pointer, "why": u.why, "title": u.title});
-                    if let Some(open) = view.open(source, &u.pointer, u.uid.as_deref()) {
+                    if let Some(open) = view.open(
+                        source,
+                        &u.pointer,
+                        u.uid.as_deref(),
+                        u.recurrence_id.as_deref(),
+                    ) {
                         row["open"] = open;
                     }
                     row
@@ -428,9 +438,24 @@ impl Crm {
         }
         let clock = Clock::new(self.config.zone.as_deref());
         let now = self.now;
+        if q.left_out
+            && (q.quiet.is_some()
+                || q.min.is_some()
+                || q.org.is_some()
+                || q.first_after.is_some()
+                || q.last_before.is_some()
+                || q.after.is_some()
+                || q.before.is_some()
+                || q.include != Include::Written
+                || q.sort != Sort::Last)
+        {
+            return Err(Error(
+                "`left_out` takes only `find`, `limit` and `offset`".into(),
+            ));
+        }
         let quiet =
             match &q.quiet {
-                Some(span) => Some(crml::time::before(now, span).ok_or_else(|| {
+                Some(span) => Some(clock.back(span, now).ok_or_else(|| {
                     Error("`quiet` takes a span such as 30d, 8w, 12m or 2y".into())
                 })?),
                 None => None,
@@ -562,20 +587,30 @@ impl Crm {
             });
             let domain = !needle.contains(['@', ' ']) && needle.contains('.');
             if here.is_empty() && card.is_empty() && domain {
-                let end = format!("@{needle}");
-                here = matching(&|p| p.addresses.iter().any(|a| a.address.ends_with(&end)));
+                let sub = format!(".{needle}");
+                here = matching(&|p| {
+                    p.addresses.iter().any(|a| {
+                        a.address
+                            .split_once('@')
+                            .is_some_and(|(_, d)| d == needle || d.ends_with(&sub))
+                    })
+                });
             }
-            // in a list only whole addresses and domains, else a word would widen it without saying
-            if here.is_empty() && card.is_empty() && !several {
+            // in a list only whole addresses and domains match by address, never a substring
+            let by_address = !several;
+            let by_name = !needle.contains('@') && !domain;
+            if here.is_empty() && card.is_empty() && (by_address || by_name) {
                 let words: Vec<&str> = needle
                     .split(|c: char| !c.is_alphanumeric())
                     .filter(|w| !w.is_empty())
                     .collect();
                 here = matching(&|p| {
-                    p.addresses
-                        .iter()
-                        .any(|a| a.address.contains(needle.as_str()))
-                        || (!words.is_empty()
+                    (by_address
+                        && p.addresses
+                            .iter()
+                            .any(|a| a.address.contains(needle.as_str())))
+                        || (by_name
+                            && !words.is_empty()
                             && p.name.as_deref().is_some_and(|n| {
                                 let n = n.to_lowercase();
                                 words.iter().all(|w| n.contains(w))
@@ -611,6 +646,7 @@ impl Crm {
             .filter(|e| e.start.is_some_and(|s| s > now))
             .cloned()
             .collect();
+        let cards = input.cards.clone();
         let book = Book::build(input, &self.rules, now);
         let view = self.view();
         let org_names = org_names(&book);
@@ -671,8 +707,14 @@ impl Crm {
             .addresses
             .iter()
             .map(|a| {
+                let last = p
+                    .timeline
+                    .iter()
+                    .find(|i| i.when == a.last && i.who.contains(&a.address))
+                    .and_then(|i| view.written(i))
+                    .or_else(|| view.time_of(p, a.last));
                 json!({"address": a.address, "sent": a.sent, "received": a.received,
-                       "meetings": a.meetings, "last": view.time_of(p, a.last)})
+                       "meetings": a.meetings, "last": last})
             })
             .collect();
         person["phones"] = json!(p.phones);
@@ -682,9 +724,12 @@ impl Crm {
             .iter()
             .map(|c| json!({"source": c.source, "id": c.id}))
             .collect();
-        let last_met = p.timeline.iter().find(|i| i.kind == Kind::Meeting);
+        let last_met = p
+            .timeline
+            .iter()
+            .find(|i| i.kind == Kind::Meeting && i.when.is_some());
         person["last_met"] = json!(last_met.and_then(|i| view.written(i)));
-        person["next_met"] = json!(next_met(&view, p, ahead, &self.rules, now));
+        person["next_met"] = json!(next_met(&view, p, ahead, cards, &self.rules, now));
         person["by_year"] = by_year(&view, p);
         person["timeline"] = shown
             .iter()
@@ -701,7 +746,7 @@ impl Crm {
                     "with": i.who,
                 });
                 let uid = i.pointer.message_id.as_deref();
-                if let Some(open) = view.open(&i.pointer.source, &i.pointer.id, uid) {
+                if let Some(open) = view.open(&i.pointer.source, &i.pointer.id, uid, None) {
                     entry["open"] = open;
                 }
                 if let Some(s) = subjects.get(&(i.pointer.source.as_str(), i.pointer.id.as_str())) {
@@ -752,9 +797,10 @@ impl Crm {
         if let Some(answer) = self.no_contacts() {
             return Ok(answer);
         }
+        let clock = Clock::new(self.config.zone.as_deref());
         let quiet =
             match &q.quiet {
-                Some(span) => Some(crml::time::before(self.now, span).ok_or_else(|| {
+                Some(span) => Some(clock.back(span, self.now).ok_or_else(|| {
                     Error("`quiet` takes a span such as 30d, 8w, 12m or 2y".into())
                 })?),
                 None => None,
@@ -911,10 +957,10 @@ fn row(view: &View, row: &Row, org_names: &BTreeMap<String, String>, now: i64) -
         "address": p.addresses.first().map(|a| &a.address),
         "organisation": p.organisation,
         "organisation_name": org_name(p, org_names),
-        "first": view.time_of(p, p.first),
-        "last": view.time_of(p, p.last),
-        "last_sent": view.time_of(p, row.latest(Direction::Sent)),
-        "last_received": view.time_of(p, row.latest(Direction::Received)),
+        "first": p.timeline.iter().rev().find(|i| i.when == p.first).and_then(|i| view.written(i)).or_else(|| p.first.map(|s| view.clock.time(s))),
+        "last": p.timeline.iter().find(|i| i.when == p.last).and_then(|i| view.written(i)).or_else(|| p.last.map(|s| view.clock.time(s))),
+        "last_sent": row.latest(Direction::Sent).and_then(|i| view.written(i)),
+        "last_received": row.latest(Direction::Received).and_then(|i| view.written(i)),
         "sent": row.sent,
         "received": row.received,
         "meetings": row.meetings,
@@ -958,11 +1004,13 @@ fn next_met(
     view: &View,
     p: &Person,
     ahead: Vec<crml::Event>,
+    cards: Vec<crml::Card>,
     rules: &Rules,
     now: i64,
 ) -> Option<String> {
     let input = Input {
         events: ahead,
+        cards,
         ..Input::default()
     };
     let book = Book::build(input, rules, now.saturating_add(100 * 366 * 86_400));

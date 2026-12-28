@@ -88,9 +88,10 @@ fn held(object: &str) -> Vec<Value> {
     }
 }
 
-fn method(name: &str, args: &Value) -> Value {
+fn method(name: &str, args: &Value, extra: impl Fn(&str) -> Vec<Value>) -> Value {
     let (object, what) = name.split_once('/').unwrap();
-    let all = held(object);
+    let mut all = held(object);
+    all.extend(extra(object));
     let first = args["position"].as_u64().unwrap_or(0) == 0 && args["anchor"].is_null();
     let list: Vec<Value> = match what {
         "get" => match args["ids"].as_array() {
@@ -113,7 +114,7 @@ fn method(name: &str, args: &Value) -> Value {
            "hasMoreChanges": false, "canCalculateChanges": false})
 }
 
-fn fake() -> String {
+fn fake_with(extra: impl Fn(&str) -> Vec<Value> + Send + 'static) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let base = url.clone();
@@ -153,7 +154,7 @@ fn fake() -> String {
                     .as_array()
                     .unwrap()
                     .iter()
-                    .map(|c| json!([c[0], method(c[0].as_str().unwrap(), &c[1]), c[2]]))
+                    .map(|c| json!([c[0], method(c[0].as_str().unwrap(), &c[1], &extra), c[2]]))
                     .collect();
                 json!({"methodResponses": answers, "sessionState": "s"})
             };
@@ -172,18 +173,35 @@ struct Server(PathBuf);
 
 impl Server {
     fn new(name: &str) -> Server {
+        Server::with(name, "Europe/Zurich", |_| Vec::new())
+    }
+
+    fn with(name: &str, zone: &str, extra: impl Fn(&str) -> Vec<Value> + Send + 'static) -> Server {
         let dir =
             Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let config = format!(
-            "zone = \"Europe/Zurich\"\n[rules]\nown = [\"{ME}\"]\n[[source]]\nname = \"live\"\n\
+            "zone = \"{zone}\"\n[rules]\nown = [\"{ME}\"]\n[[source]]\nname = \"live\"\n\
              kind = \"jmap\"\nurl = \"{}\"\nuser = \"{ME}\"\npassword = \"env:PATH\"\n\
              accounts = [\"{ME}\"]\n",
-            fake()
+            fake_with(extra)
         );
         std::fs::write(dir.join("crmc.toml"), config).unwrap();
         Server(dir)
+    }
+
+    fn rpc(&self, message: Value) -> Value {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_crmc"))
+            .args(["--config", "crmc.toml", "--now", "2026-12-27", "mcp"])
+            .current_dir(&self.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{message}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        serde_json::from_slice(&out.stdout).unwrap()
     }
 
     /// The text of the tool's answer, and whether it is an error.
@@ -444,4 +462,219 @@ fn a_chain_of_questions() {
         json!({"who": addresses, "kind": "mail", "before": person["last"], "limit": 1}),
     );
     assert_eq!(before["person"]["timeline"][0]["open"]["id"], "m6");
+}
+
+#[test]
+fn zone_edge_all_day_and_floating_in_non_utc_zone() {
+    let allday_person = "dana@day.example";
+    let ny = Server::with(
+        "zone-edge-ny",
+        "America/New_York",
+        move |object| match object {
+            "Email" => vec![mail("m-ny", "2026-06-01T04:00:00Z", ME, allday_person)],
+            "CalendarEvent" => vec![json!({
+                "id": "allday-ny", "uid": "ev-allday-ny", "title": "All day",
+                "start": "2026-06-01T00:00:00", "duration": "P1D", "showWithoutTime": true,
+                "organizerCalendarAddress": format!("mailto:{ME}"),
+                "participants": {
+                    "o": {"calendarAddress": format!("mailto:{ME}"), "roles": {"owner": true},
+                          "participationStatus": "accepted"},
+                    "g": {"calendarAddress": format!("mailto:{allday_person}"),
+                          "participationStatus": "accepted"}}
+            })],
+            _ => Vec::new(),
+        },
+    );
+    let after = ny.get(
+        "people",
+        json!({"first_after": "2026-06-01", "find": allday_person}),
+    );
+    assert_eq!(after["total"], 1, "{after}");
+    let row = &after["people"][0];
+    assert_eq!(row["first"], "2026-06-01", "{row}");
+    assert_eq!(row["last_sent"], "2026-06-01T00:00-04:00", "{row}");
+    let before = ny.get(
+        "people",
+        json!({"last_before": "2026-05-31", "find": allday_person}),
+    );
+    assert_eq!(before["total"], 0, "{before}");
+
+    let akl = Server::with("zone-edge-akl", "Pacific/Auckland", |object| match object {
+        "CalendarEvent" => vec![json!({
+            "id": "flt", "uid": "ev-flt", "title": "Floating",
+            "start": "2025-03-01T00:30:00", "duration": "PT1H",
+            "organizerCalendarAddress": format!("mailto:{ME}"),
+            "participants": {
+                "o": {"calendarAddress": format!("mailto:{ME}"), "roles": {"owner": true},
+                      "participationStatus": "accepted"},
+                "g": {"calendarAddress": "mailto:flt@day.example",
+                      "participationStatus": "accepted"}}
+        })],
+        _ => Vec::new(),
+    });
+    let p = akl.get("person", json!({"who": "flt@day.example"}));
+    assert_eq!(p["person"]["last"], "2025-03-01T00:30+13:00", "{p}");
+}
+
+#[test]
+fn next_met_reaches_yearly_series_and_card_promoted_role_address() {
+    let server = Server::with("next-met-edge", "Europe/Zurich", |object| match object {
+        "CalendarEvent" => vec![
+            json!({
+                "id": "yearly", "uid": "ev-yearly", "title": "Annual",
+                "start": "2025-12-26T10:00:00", "timeZone": "Europe/Zurich", "duration": "PT1H",
+                "recurrenceRule": {"frequency": "yearly"},
+                "organizerCalendarAddress": format!("mailto:{ME}"),
+                "participants": {
+                    "o": {"calendarAddress": format!("mailto:{ME}"), "roles": {"owner": true},
+                          "participationStatus": "accepted"},
+                    "g": {"calendarAddress": "mailto:year@firm.example",
+                          "participationStatus": "accepted"}}
+            }),
+            json!({
+                "id": "office-past", "uid": "ev-office-past", "title": "Past",
+                "start": "2026-12-01T10:00:00", "timeZone": "Europe/Zurich", "duration": "PT1H",
+                "organizerCalendarAddress": format!("mailto:{ME}"),
+                "participants": {
+                    "o": {"calendarAddress": format!("mailto:{ME}"), "roles": {"owner": true},
+                          "participationStatus": "accepted"},
+                    "g": {"calendarAddress": "mailto:office@firm.example",
+                          "participationStatus": "accepted"}}
+            }),
+            json!({
+                "id": "office-next", "uid": "ev-office-next", "title": "Next",
+                "start": "2027-01-10T10:00:00", "timeZone": "Europe/Zurich", "duration": "PT1H",
+                "organizerCalendarAddress": format!("mailto:{ME}"),
+                "participants": {
+                    "o": {"calendarAddress": format!("mailto:{ME}"), "roles": {"owner": true},
+                          "participationStatus": "accepted"},
+                    "g": {"calendarAddress": "mailto:office@firm.example",
+                          "participationStatus": "accepted"}}
+            }),
+        ],
+        "ContactCard" => vec![json!({
+            "@type": "Card", "version": "1.0", "id": "office", "uid": "urn:office",
+            "kind": "individual", "name": {"full": "Office Lead"},
+            "emails": {"e0": {"address": "office@firm.example"}}
+        })],
+        _ => Vec::new(),
+    });
+    let yearly = server.get("person", json!({"who": "year@firm.example"}));
+    assert_eq!(
+        yearly["person"]["next_met"], "2027-12-26T10:00+01:00",
+        "{yearly}"
+    );
+
+    let office = server.get("person", json!({"who": "office@firm.example"}));
+    assert_eq!(
+        office["person"]["next_met"], "2027-01-10T10:00+01:00",
+        "{office}"
+    );
+}
+
+#[test]
+fn person_who_list_matches_names_and_subdomains_without_widening_addresses() {
+    let server = Server::with("who-list", "Europe/Zurich", |object| match object {
+        "Email" => vec![
+            mail("m-sub", "2026-12-21T09:00:00Z", ME, "sub@dept.firm.example"),
+            mail("m-abob", "2026-12-21T10:00:00Z", ME, "abob@firm.example"),
+        ],
+        _ => Vec::new(),
+    });
+    let mixed = server.get("person", json!({"who": [ANNA, "Carl Example"]}));
+    assert_eq!(mixed["answer"], "candidates", "{mixed}");
+    assert_eq!(mixed["total"], 2, "{mixed}");
+
+    let names = server.get("person", json!({"who": ["Anna Keller", "Carl Example"]}));
+    assert_eq!(names["answer"], "candidates", "{names}");
+    assert_eq!(names["total"], 2, "{names}");
+
+    let domains = server.get("person", json!({"who": ["firm.example", "carl.example"]}));
+    let addrs = each(&domains["people"], "address");
+    assert!(addrs.contains(&"sub@dept.firm.example"), "{domains}");
+    assert!(addrs.contains(&ANNA), "{domains}");
+    assert!(addrs.contains(&"carl@carl.example"), "{domains}");
+
+    let exact = server.get("person", json!({"who": [ANNA, "bob@firm.example"]}));
+    assert_eq!(exact["answer"], "person", "{exact}");
+    assert_eq!(exact["person"]["address"], ANNA, "{exact}");
+}
+
+#[test]
+fn open_omits_empty_ids_and_keeps_unplaced_recurrence_id() {
+    let server = Server::with("open-edge", "Europe/Zurich", |object| match object {
+        "CalendarEvent" => vec![
+            event("empty-uid", "2026-12-10T10:00:00", json!({"uid": ""})),
+            event(
+                "empty-rid",
+                "2026-12-11T10:00:00",
+                json!({"uid": "ev-ok", "recurrenceId": ""}),
+            ),
+            event(
+                "bad-occ",
+                "2026-03-09T10:00:00",
+                json!({"uid": "ev-bad", "timeZone": "Mars/Olympus", "recurrenceId": "2026-03-09T10:00:00"}),
+            ),
+        ],
+        _ => Vec::new(),
+    });
+    let p = server.get("person", json!({"who": ANNA, "limit": 50}));
+    let timeline = p["person"]["timeline"].as_array().unwrap();
+    let empty_uid = timeline
+        .iter()
+        .find(|i| i["id"] == "event/a/empty-uid")
+        .unwrap();
+    assert!(empty_uid.get("open").is_none(), "{empty_uid}");
+    let empty_rid = timeline
+        .iter()
+        .find(|i| i["id"] == "event/a/empty-rid")
+        .unwrap();
+    assert_eq!(
+        empty_rid["open"],
+        json!({"family": "cal", "kind": "event", "uid": "ev-ok"}),
+        "{empty_rid}"
+    );
+    let unplaced = &p["from_events"]["not_placed"][0];
+    assert_eq!(
+        unplaced["open"],
+        json!({"family": "cal", "kind": "event", "uid": "ev-bad", "recurrence_id": "2026-03-09T10:00:00"}),
+        "{unplaced}"
+    );
+}
+
+#[test]
+fn incompatible_filters_and_limits_are_refused() {
+    let server = Server::new("incompatible-args");
+    let org = server.refused("people", json!({"left_out": true, "org": "firm.example"}));
+    assert!(org.contains("left_out"), "{org}");
+    let after = server.refused("people", json!({"left_out": true, "after": "2026-01-01"}));
+    assert!(after.contains("left_out"), "{after}");
+    let from = server.refused("card", json!({"who": ANNA, "from": 100}));
+    assert!(from.contains("originals"), "{from}");
+}
+
+#[test]
+fn mcp_descriptions_are_accurate_and_mark_event_ids_untrusted() {
+    let server = Server::new("mcp-desc");
+    let init = server.rpc(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}));
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("UID"), "{instructions}");
+    assert!(instructions.contains("message ID"), "{instructions}");
+
+    let list = server.rpc(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let find = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
+    let person_desc = find("person")["description"].as_str().unwrap();
+    assert!(
+        !person_desc.contains("only if the owner is a participant who accepted"),
+        "{person_desc}"
+    );
+    assert!(person_desc.contains("tentative"), "{person_desc}");
+    assert!(person_desc.contains("UID"), "{person_desc}");
+    assert!(person_desc.contains("recurrence ID"), "{person_desc}");
+    assert!(person_desc.contains("within a year"), "{person_desc}");
+
+    let people_desc = find("people")["description"].as_str().unwrap();
+    assert!(people_desc.contains("after"), "{people_desc}");
+    assert!(people_desc.contains("before"), "{people_desc}");
 }

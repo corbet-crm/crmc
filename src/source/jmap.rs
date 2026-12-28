@@ -358,9 +358,10 @@ impl Jmap {
             }
         }
         if let Some(calendar) = &mut account.calendar {
+            let far_enough = now.saturating_add(calendar::YEAR) <= calendar.until;
             match next() {
-                Since::Nothing if now < calendar.until => {}
-                Since::Changed(changes) if now < calendar.until && changes.is_empty() => {
+                Since::Nothing if far_enough => {}
+                Since::Changed(changes) if far_enough && changes.is_empty() => {
                     calendar.state = changes.new_state;
                 }
                 // one change can alter many occurrences: the calendar is read again as a whole

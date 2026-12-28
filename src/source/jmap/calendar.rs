@@ -13,9 +13,11 @@ use cmll::{AccountId, Client, Value};
 use crml::{Event, Mailbox, Participant};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Minimum horizon kept ahead of `now` so yearly series stay reachable for `next_met`.
+pub(super) const YEAR: i64 = 366 * 86_400;
 /// Recurring events are expanded this far past now, so that a server that keeps running need not read the
 /// calendar again for every question.
-const AHEAD: i64 = 364 * 86_400;
+const AHEAD: i64 = 400 * 86_400;
 /// The first and last moment looked at (years 5 and 9000).
 const FIRST: i64 = -62_000_000_000;
 const LAST: i64 = 221_800_000_000;
@@ -38,6 +40,7 @@ pub struct Unplaced {
     /// The event's own title.
     pub title: String,
     pub uid: Option<String>,
+    pub recurrence_id: Option<String>,
 }
 
 impl Jmap {
@@ -96,7 +99,14 @@ impl Jmap {
                         pointer: self.pointer("event", account, id, None).id,
                         why: why.what(),
                         title: stored["title"].as_str().unwrap_or_default().to_owned(),
-                        uid: stored["uid"].as_str().map(str::to_owned),
+                        uid: stored["uid"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        recurrence_id: stored["recurrenceId"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
                     });
                 }
                 for one in expanded.occurrences {
@@ -116,16 +126,16 @@ impl Jmap {
                     }
                     // an occurrence stored on its own, without its series, names which one it is
                     if one.recurrence_id.is_none()
-                        && let Some(at) = stored["recurrenceId"].as_str()
+                        && let Some(at) = stored["recurrenceId"].as_str().filter(|s| !s.is_empty())
                     {
                         marks.lone.insert(pointer.id.clone(), at.to_owned());
                     }
-                    // a date without a time is that date in every zone
+                    // a date without a time is that date in the configured zone (else UTC)
                     let start = if one.all_day {
                         let zone = one.zone.as_deref().and_then(calz::zone);
                         let zone = zone.unwrap_or_else(|| floating.clone());
                         let date = one.start.to_zoned_datetime(zone).date();
-                        date.to_zoned_datetime(TimeZone::UTC)
+                        date.to_zoned_datetime(floating.clone())
                             .map_or(one.start, |midnight| midnight.timestamp())
                     } else {
                         one.start
