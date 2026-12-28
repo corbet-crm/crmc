@@ -167,14 +167,48 @@ fn people(v: &Value) -> String {
     )
 }
 
+fn quoted(raw: &str) -> String {
+    let mut out = String::from("\"");
+    for (at, c) in raw.chars().enumerate() {
+        if at == LONGEST {
+            out.push_str(" [cut]");
+            break;
+        }
+        if hostile(c) {
+            let _ = write!(out, "\\u{:04x}", u32::from(c));
+        } else if matches!(c, '\\' | '"') {
+            out.push('\\');
+            out.push(c);
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// `cml SOURCE ID` or `cal UID [RECURRENCE]`: what the other tools take.
 fn opened(open: &Value) -> String {
-    ["family", "source", "uid", "id", "recurrence_id"]
-        .iter()
-        .map(|k| text(&open[*k]))
-        .filter(|t| !t.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut parts = Vec::new();
+    if let Some(family) = open["family"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(plain(family, LONGEST));
+    }
+    if let Some(source) = open["source"].as_str().filter(|s| !s.is_empty()) {
+        if source
+            .chars()
+            .any(|c| c.is_whitespace() || hostile(c) || matches!(c, '"' | '\\'))
+        {
+            parts.push(quoted(source));
+        } else {
+            parts.push(plain(source, LONGEST));
+        }
+    }
+    for key in ["uid", "id", "recurrence_id"] {
+        if let Some(val) = open[key].as_str().filter(|s| !s.is_empty()) {
+            parts.push(quoted(val));
+        }
+    }
+    parts.join(" ")
 }
 
 fn person(p: &Value) -> String {
@@ -318,6 +352,37 @@ fn check(v: &Value) -> String {
     out
 }
 
+fn incomplete(gaps: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(n) = gaps["cards_refused"].as_u64() {
+        parts.push(format!("{n} cards refused"));
+    }
+    for s in list(&gaps["sources_not_read"]) {
+        parts.push(format!("source {} not read", text(&s["source"])));
+    }
+    let without = joined(&gaps["accounts_without_contacts"], ", ");
+    if !without.is_empty() {
+        parts.push(format!("accounts without contacts: {without}"));
+    }
+    for c in list(&gaps["caps_reached"]) {
+        let cap = text(&c["cap"]);
+        let src = text(&c["source"]);
+        if let Some(not_read) = c["not_read"].as_u64() {
+            parts.push(format!("{src} reached {cap} ({not_read} not read)"));
+        } else {
+            parts.push(format!("{src} reached {cap}"));
+        }
+    }
+    if let Some(n) = gaps["cards_missing_total"].as_u64() {
+        parts.push(format!("{n} cards missing"));
+    }
+    if parts.is_empty() {
+        "incomplete\n".to_owned()
+    } else {
+        format!("incomplete: {}\n", parts.join("; "))
+    }
+}
+
 pub fn render(answer: &Value) -> String {
     let mut out = body(answer);
     if let Some(next) = answer["next_offset"].as_u64() {
@@ -338,6 +403,23 @@ pub fn render(answer: &Value) -> String {
         for e in list(&answer["from_events"]["not_placed"]) {
             let _ = writeln!(out, "  {}: {}", text(&e["why"]), text(&e["title"]));
         }
+    }
+    let formatted = matches!(
+        answer["answer"].as_str(),
+        Some(
+            "people"
+                | "left_out"
+                | "candidates"
+                | "person"
+                | "orgs"
+                | "duplicates"
+                | "check"
+                | "anniversaries"
+                | "no_contact_sources"
+        )
+    );
+    if formatted && !answer["incomplete"].is_null() {
+        out.push_str(&incomplete(&answer["incomplete"]));
     }
     out
 }
@@ -389,5 +471,37 @@ fn body(answer: &Value) -> String {
             text(&answer["note"])
         ),
         _ => format!("{}\n", json(&format!("{answer:#}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn opened_quotes_external_uid_and_recurrence_id() {
+        let spoofed = opened(&json!({
+            "family": "cal",
+            "kind": "event",
+            "uid": "brief 2026-06-01T09:00:00",
+        }));
+        let real = opened(&json!({
+            "family": "cal",
+            "kind": "event",
+            "uid": "brief",
+            "recurrence_id": "2026-06-01T09:00:00",
+        }));
+        assert_ne!(spoofed, real);
+        assert_eq!(spoofed, r#"cal "brief 2026-06-01T09:00:00""#);
+        assert_eq!(real, r#"cal "brief" "2026-06-01T09:00:00""#);
+
+        let escaped = opened(&json!({
+            "family": "cal",
+            "kind": "event",
+            "uid": r#"brief" "2026-06-01T09:00:00"#,
+        }));
+        assert_ne!(escaped, real);
+        assert_eq!(escaped, r#"cal "brief\" \"2026-06-01T09:00:00""#);
     }
 }

@@ -5,8 +5,8 @@
 
 use crate::error::{Error, Result};
 use calz::jiff::civil::{Date, DateTime};
-use calz::jiff::tz::TimeZone;
-use calz::jiff::{Span, Timestamp, ZonedDateTime};
+use calz::jiff::tz::{AmbiguousOffset, TimeZone};
+use calz::jiff::{SignedDuration, Span, Timestamp, ZonedDateTime};
 
 const FORMS: &str = "takes a day (2026-05-01), an instant (2026-05-01T14:00+02:00) or a span back from now \
 (30d, 8w, 12m, 2y)";
@@ -48,16 +48,53 @@ impl Clock {
         self.zoned(second).date()
     }
 
-    fn midnight(&self, date: Date) -> Option<i64> {
-        let start = date.to_zoned_datetime(self.zone.clone()).ok()?;
-        Some(start.timestamp().as_second())
+    /// First instant of `date` in the configured zone, handling gaps and folds around midnight.
+    fn day_start(&self, date: Date) -> Option<i64> {
+        let dt = date.at(0, 0, 0, 0);
+        let ts = match self.zone.to_ambiguous_timestamp(dt).offset() {
+            AmbiguousOffset::Unambiguous { offset } => offset.to_timestamp(dt).ok()?,
+            AmbiguousOffset::Gap { after, .. } => {
+                let probe = after.to_timestamp(dt).ok()?;
+                self.zone.following(probe).next()?.timestamp()
+            }
+            AmbiguousOffset::Fold { before, after } => {
+                let first = before.to_timestamp(dt).ok()?;
+                let later = after.to_timestamp(dt).ok()?;
+                if later
+                    .checked_sub(SignedDuration::from_nanos(1))
+                    .ok()
+                    .is_some_and(|t| t.to_zoned_datetime(self.zone.clone()).date() < date)
+                {
+                    later
+                } else {
+                    first
+                }
+            }
+        };
+        Some(ts.as_second())
     }
 
-    /// The first moment after `date`, keeping repeated late-evening hours on fallback days.
+    fn midnight(&self, date: Date) -> Option<i64> {
+        self.day_start(date)
+    }
+
+    /// The first moment of the day after `date`.
     fn day_end(&self, date: Date) -> Option<i64> {
-        let next = date.tomorrow().ok()?.at(0, 0, 0, 0);
-        let end = self.zone.to_ambiguous_zoned_datetime(next).later().ok()?;
-        Some(end.timestamp().as_second())
+        self.day_start(date.tomorrow().ok()?)
+    }
+
+    /// Parse `--now` as the start of a day in the configured zone, else as an instant.
+    pub fn now(&self, text: &str) -> Result<i64> {
+        let wrong = || Error("--now takes a day: YYYY-MM-DD".into());
+        if !text.contains(['T', 't', ' ']) {
+            let bytes = text.as_bytes();
+            if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+                return Err(wrong());
+            }
+            let date: Date = text.parse().map_err(|_| wrong())?;
+            return self.day_start(date).ok_or_else(wrong);
+        }
+        crml::time::parse(text).ok_or_else(wrong)
     }
 
     /// Rounds a subsecond instant up so integer-second bounds exclude earlier fractions.
@@ -72,7 +109,7 @@ impl Clock {
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        let n: i64 = digits.parse().ok().filter(|n| (1..=1000).contains(n))?;
+        let n: i64 = digits.parse().ok().filter(|&n| n >= 1)?;
         let span = match unit {
             'd' => Span::new().try_days(n),
             'w' => Span::new().try_weeks(n),
@@ -225,6 +262,44 @@ mod tests {
                 .before("before", "2026-12-01T10:00:00.5+01:00", 0)
                 .unwrap(),
             expected
+        );
+    }
+
+    #[test]
+    fn day_boundaries_in_havana_and_st_johns() {
+        let havana = Clock::new(Some("America/Havana"));
+        let havana_end = havana.before("before", "2020-10-31", 0).unwrap();
+        assert_eq!(havana_end, ts("2020-11-01T04:00:00Z"));
+        let nov1_0030_cdt = ts("2020-11-01T04:30:00Z");
+        assert!(
+            nov1_0030_cdt >= havana_end,
+            "nov1_0030_cdt={nov1_0030_cdt} havana_end={havana_end}"
+        );
+
+        let st_johns = Clock::new(Some("America/St_Johns"));
+        let st_johns_start = st_johns.after("after", "2009-11-01", 0).unwrap();
+        assert_eq!(st_johns_start, ts("2009-11-01T03:30:00Z"));
+        let oct31_2330_nst = ts("2009-11-01T03:00:00Z");
+        assert!(
+            oct31_2330_nst < st_johns_start,
+            "oct31_2330_nst={oct31_2330_nst} st_johns_start={st_johns_start}"
+        );
+
+        let apia = Clock::new(Some("Pacific/Apia"));
+        let expected = ts("2011-12-30T10:00:00Z");
+        assert_eq!(apia.before("before", "2011-12-29", 0).unwrap(), expected);
+        assert_eq!(apia.after("after", "2011-12-30", 0).unwrap(), expected);
+        assert_eq!(apia.before("before", "2011-12-30", 0).unwrap(), expected);
+        assert_eq!(apia.after("after", "2011-12-31", 0).unwrap(), expected);
+    }
+
+    #[test]
+    fn large_day_span_is_accepted() {
+        let zurich = Clock::new(Some("Europe/Zurich"));
+        let now = ts("2026-12-27T00:00:00+01:00");
+        assert_eq!(
+            zurich.back("1095d", now),
+            Some(ts("2023-12-28T00:00:00+01:00"))
         );
     }
 }

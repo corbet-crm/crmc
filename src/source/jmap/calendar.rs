@@ -8,10 +8,11 @@
 use super::{CHUNK, Calendar, Jmap, all_ids, failed, state_of};
 use crate::error::{Result, error};
 use calz::jiff::Timestamp;
+use calz::jiff::civil::DateTime;
 use calz::jiff::tz::TimeZone;
 use cmll::{AccountId, Client, Value};
 use crml::{Event, Mailbox, Participant};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Minimum horizon kept ahead of `now` so yearly series stay reachable for `next_met`.
 pub(super) const YEAR: i64 = 366 * 86_400;
@@ -40,7 +41,41 @@ pub struct Unplaced {
     /// The event's own title.
     pub title: String,
     pub uid: Option<String>,
-    pub recurrence_id: Option<String>,
+}
+
+fn lone_occurrence(event: &Value) -> Option<&str> {
+    let recurring = ["recurrenceRule", "recurrenceRules", "recurrenceOverrides"]
+        .iter()
+        .any(|k| !event[*k].is_null());
+    event["recurrenceId"]
+        .as_str()
+        .filter(|s| !recurring && !s.is_empty())
+}
+
+fn placeable(event: &Value) -> bool {
+    event["start"]
+        .as_str()
+        .is_some_and(|s| s.parse::<DateTime>().is_ok())
+        && event["timeZone"]
+            .as_str()
+            .is_none_or(|z| calz::zone(z).is_some())
+}
+
+fn local_id(series: &Value, lone: &Value) -> Option<DateTime> {
+    let at: DateTime = lone["recurrenceId"].as_str()?.parse().ok()?;
+    let zone = |v: &Value| v.as_str().and_then(calz::zone);
+    match (
+        zone(&lone["recurrenceIdTimeZone"]),
+        zone(&series["timeZone"]),
+    ) {
+        (Some(own), Some(of)) => Some(
+            at.to_zoned_datetime(own)
+                .ok()?
+                .with_time_zone(of)
+                .datetime(),
+        ),
+        _ => Some(at),
+    }
 }
 
 impl Jmap {
@@ -50,7 +85,7 @@ impl Jmap {
         account: &AccountId,
         now: i64,
     ) -> Result<Calendar> {
-        const PROPERTIES: [&str; 14] = [
+        const PROPERTIES: [&str; 15] = [
             "id",
             "uid",
             "title",
@@ -65,6 +100,7 @@ impl Jmap {
             "recurrenceRules",
             "recurrenceOverrides",
             "recurrenceId",
+            "recurrenceIdTimeZone",
         ];
         let state = state_of(client, account, "CalendarEvent")?;
         let ids = all_ids(client, account, "CalendarEvent")?;
@@ -76,80 +112,113 @@ impl Jmap {
             .as_deref()
             .and_then(calz::zone)
             .unwrap_or(TimeZone::UTC);
-        let mut events = Vec::new();
-        let mut unplaced = Vec::new();
-        let mut as_utc = Vec::new();
-        let mut marks = Marks::default();
+        let mut stored_events = Vec::new();
         for chunk in ids.chunks(CHUNK) {
             let got = client
                 .get(account, "CalendarEvent", chunk, &PROPERTIES)
                 .map_err(failed)?;
-            for stored in &got.list {
-                let (Some(id), Some(members)) = (stored["id"].as_str(), stored.as_object()) else {
+            for stored in got.list {
+                if stored["id"].as_str().is_none() || !stored.is_object() {
                     return error("an event came without an id");
+                }
+                stored_events.push(stored);
+            }
+        }
+        let mut lones_by_uid: HashMap<&str, Vec<&Value>> = HashMap::new();
+        for stored in &stored_events {
+            if lone_occurrence(stored).is_some()
+                && placeable(stored)
+                && let Some(uid) = stored["uid"].as_str().filter(|s| !s.is_empty())
+            {
+                lones_by_uid.entry(uid).or_default().push(stored);
+            }
+        }
+        let mut events = Vec::new();
+        let mut unplaced = Vec::new();
+        let mut as_utc = Vec::new();
+        let mut marks = Marks::default();
+        for stored in &stored_events {
+            let id = stored["id"].as_str().expect("checked above");
+            let members = stored.as_object().expect("checked above");
+            let replaced: BTreeSet<String> = if lone_occurrence(stored).is_none() {
+                stored["uid"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .and_then(|uid| lones_by_uid.get(uid))
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|lone| {
+                        local_id(stored, lone)
+                            .map(|dt| dt.strftime("%Y-%m-%dT%H:%M:%S").to_string())
+                    })
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
+            let repeats = ["recurrenceRule", "recurrenceRules", "recurrenceOverrides"]
+                .iter()
+                .any(|k| !stored[*k].is_null());
+            // a single event counts whenever it is; a series has no end of its own
+            let to = if repeats { until } else { LAST };
+            let expanded = calz::expand(members, (at(FIRST), at(to)), &floating);
+            if let Some(why) = expanded.unplaced {
+                unplaced.push(Unplaced {
+                    pointer: self.pointer("event", account, id, None).id,
+                    why: why.what(),
+                    title: stored["title"].as_str().unwrap_or_default().to_owned(),
+                    uid: stored["uid"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                });
+            }
+            for one in expanded.occurrences {
+                if one
+                    .recurrence_id
+                    .as_deref()
+                    .is_some_and(|r| replaced.contains(r))
+                {
+                    continue;
+                }
+                let member = |name: &str| {
+                    one.event
+                        .get(name)
+                        .map_or(Value::Null, std::borrow::Cow::into_owned)
                 };
-                let repeats = ["recurrenceRule", "recurrenceRules", "recurrenceOverrides"]
-                    .iter()
-                    .any(|k| !stored[*k].is_null());
-                // a single event counts whenever it is; a series has no end of its own
-                let to = if repeats { until } else { LAST };
-                let expanded = calz::expand(members, (at(FIRST), at(to)), &floating);
-                if let Some(why) = expanded.unplaced {
-                    unplaced.push(Unplaced {
-                        pointer: self.pointer("event", account, id, None).id,
-                        why: why.what(),
-                        title: stored["title"].as_str().unwrap_or_default().to_owned(),
-                        uid: stored["uid"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned),
-                        recurrence_id: stored["recurrenceId"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned),
-                    });
+                // every occurrence is a thing of its own, found again by the series' id
+                let own = match &one.recurrence_id {
+                    Some(at) => format!("{id}/{at}"),
+                    None => id.to_owned(),
+                };
+                let pointer = self.pointer("event", account, &own, stored["uid"].as_str());
+                if one.all_day {
+                    marks.all_day.insert(pointer.id.clone());
                 }
-                for one in expanded.occurrences {
-                    let member = |name: &str| {
-                        one.event
-                            .get(name)
-                            .map_or(Value::Null, std::borrow::Cow::into_owned)
-                    };
-                    // every occurrence is a thing of its own, found again by the series' id
-                    let own = match &one.recurrence_id {
-                        Some(at) => format!("{id}/{at}"),
-                        None => id.to_owned(),
-                    };
-                    let pointer = self.pointer("event", account, &own, stored["uid"].as_str());
-                    if one.all_day {
-                        marks.all_day.insert(pointer.id.clone());
-                    }
-                    // an occurrence stored on its own, without its series, names which one it is
-                    if one.recurrence_id.is_none()
-                        && let Some(at) = stored["recurrenceId"].as_str().filter(|s| !s.is_empty())
-                    {
-                        marks.lone.insert(pointer.id.clone(), at.to_owned());
-                    }
-                    // a date without a time is that date in the configured zone (else UTC)
-                    let start = if one.all_day {
-                        let zone = one.zone.as_deref().and_then(calz::zone);
-                        let zone = zone.unwrap_or_else(|| floating.clone());
-                        let date = one.start.to_zoned_datetime(zone).date();
-                        date.to_zoned_datetime(floating.clone())
-                            .map_or(one.start, |midnight| midnight.timestamp())
-                    } else {
-                        one.start
-                    };
-                    let event = event(pointer, start.as_second(), member);
-                    if self.zone.is_none()
-                        && one.floating()
-                        && !one.all_day
-                        && !event.participants.is_empty()
-                    {
-                        as_utc.push(start.as_second());
-                    }
-                    events.push(event);
+                // an occurrence stored on its own, without its series, names which one it is
+                if one.recurrence_id.is_none()
+                    && let Some(at) = stored["recurrenceId"].as_str().filter(|s| !s.is_empty())
+                {
+                    marks.lone.insert(pointer.id.clone(), at.to_owned());
                 }
+                // a date without a time is that date in the configured zone (else UTC)
+                let start = if one.all_day {
+                    let zone = one.zone.as_deref().and_then(calz::zone);
+                    let zone = zone.unwrap_or_else(|| floating.clone());
+                    let date = one.start.to_zoned_datetime(zone).date();
+                    date.to_zoned_datetime(floating.clone())
+                        .map_or(one.start, |midnight| midnight.timestamp())
+                } else {
+                    one.start
+                };
+                let event = event(pointer, start.as_second(), member);
+                if self.zone.is_none()
+                    && one.floating()
+                    && !one.all_day
+                    && !event.participants.is_empty()
+                {
+                    as_utc.push(start.as_second());
+                }
+                events.push(event);
             }
         }
         Ok(Calendar {

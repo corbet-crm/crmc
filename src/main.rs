@@ -119,15 +119,13 @@ fn clock() -> i64 {
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {
+    let path = config::locate(cli.config)?;
+    let config = config::Config::read(&path)?;
     let fixed = match &cli.now {
-        Some(day) => Some(
-            crml::time::parse(day).ok_or_else(|| Error("--now takes a day: YYYY-MM-DD".into()))?,
-        ),
+        Some(day) => Some(when::Clock::new(config.zone.as_deref()).now(day)?),
         None => None,
     };
     let now = fixed.unwrap_or_else(clock);
-    let path = config::locate(cli.config)?;
-    let config = config::Config::read(&path)?;
     match &cli.command {
         Command::SignIn { source } => {
             let (url, provider) = config.sign_in(source.as_deref())?;

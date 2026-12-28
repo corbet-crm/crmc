@@ -7,7 +7,10 @@ use crate::config::{Config, SourceConfig};
 use crate::error::{Error, Result};
 use crate::source::Source;
 use crate::when::Clock;
-use crml::{Book, Direction, Input, Interaction, Kind, LeftOut, Message, Person, Reason, Rules};
+use crml::{
+    Book, Direction, Input, Interaction, Kind, LeftOut, Mailbox, Message, Person, Pointer, Reason,
+    Rules,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -187,6 +190,27 @@ struct View {
     clock: Clock,
     all_day: HashSet<(String, String)>,
     lone: HashMap<(String, String), String>,
+    /// JMAP sources with more than one account, where bare email IDs can collide across accounts.
+    multi_account: HashSet<String>,
+}
+
+fn looks_like_uuid(s: &str) -> bool {
+    let s = s
+        .get(..9)
+        .filter(|p| p.eq_ignore_ascii_case("urn:uuid:"))
+        .map_or(s, |_| &s[9..]);
+    let s = s
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))
+        .unwrap_or(s);
+    match s.len() {
+        32 => s.bytes().all(|b| b.is_ascii_hexdigit()),
+        36 => s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        }),
+        _ => false,
+    }
 }
 
 impl View {
@@ -223,13 +247,7 @@ impl View {
     }
 
     /// The arguments with which `cmlc` or `calc` open what the pointer names.
-    fn open(
-        &self,
-        source: &str,
-        id: &str,
-        uid: Option<&str>,
-        recurrence_id: Option<&str>,
-    ) -> Option<Value> {
+    fn open(&self, source: &str, id: &str, uid: Option<&str>) -> Option<Value> {
         let mut parts = id.splitn(4, '/');
         let (first, account, own, occurrence) =
             (parts.next()?, parts.next(), parts.next(), parts.next());
@@ -239,7 +257,6 @@ impl View {
                 let mut open = json!({"family": "cal", "kind": "event", "uid": uid});
                 let lone = self.lone.get(&(source.to_owned(), id.to_owned()));
                 if let Some(at) = occurrence
-                    .or(recurrence_id)
                     .or(lone.map(String::as_str))
                     .filter(|s| !s.is_empty())
                 {
@@ -248,6 +265,9 @@ impl View {
                 Some(open)
             }
             ("email", Some(_), Some(own)) => {
+                if self.multi_account.contains(source) || own.is_empty() || looks_like_uuid(own) {
+                    return None;
+                }
                 Some(json!({"family": "cml", "kind": "message", "source": source, "id": own}))
             }
             // an inventory: its row number, which `cmlc` writes with an i
@@ -376,6 +396,17 @@ impl Crm {
             clock: Clock::new(self.config.zone.as_deref()),
             all_day: HashSet::new(),
             lone: HashMap::new(),
+            multi_account: self
+                .config
+                .source
+                .iter()
+                .filter_map(|s| match s {
+                    SourceConfig::Jmap { name, accounts, .. } if accounts.len() > 1 => {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                })
+                .collect(),
         };
         for s in &self.sources {
             for marks in s.marks() {
@@ -407,12 +438,7 @@ impl Crm {
                 .take(UNPLACED_NAMED)
                 .map(|(source, u)| {
                     let mut row = json!({"event": u.pointer, "why": u.why, "title": u.title});
-                    if let Some(open) = view.open(
-                        source,
-                        &u.pointer,
-                        u.uid.as_deref(),
-                        u.recurrence_id.as_deref(),
-                    ) {
+                    if let Some(open) = view.open(source, &u.pointer, u.uid.as_deref()) {
                         row["open"] = open;
                     }
                     row
@@ -613,7 +639,11 @@ impl Crm {
                             && !words.is_empty()
                             && p.name.as_deref().is_some_and(|n| {
                                 let n = n.to_lowercase();
-                                words.iter().all(|w| n.contains(w))
+                                let name_words: Vec<&str> = n
+                                    .split(|c: char| !c.is_alphanumeric())
+                                    .filter(|w| !w.is_empty())
+                                    .collect();
+                                words.iter().all(|w| name_words.contains(w))
                             }))
                 });
             }
@@ -746,7 +776,7 @@ impl Crm {
                     "with": i.who,
                 });
                 let uid = i.pointer.message_id.as_deref();
-                if let Some(open) = view.open(&i.pointer.source, &i.pointer.id, uid, None) {
+                if let Some(open) = view.open(&i.pointer.source, &i.pointer.id, uid) {
                     entry["open"] = open;
                 }
                 if let Some(s) = subjects.get(&(i.pointer.source.as_str(), i.pointer.id.as_str())) {
@@ -981,7 +1011,6 @@ fn turned(input: &Input, rules: &Rules) -> Input {
                     .any(|f| rules.is_own(&f.address.trim().to_lowercase()));
             Message {
                 sent: true,
-                from: Vec::new(),
                 recipients: if by_owner || m.is_bulk() {
                     Vec::new()
                 } else {
@@ -1008,10 +1037,31 @@ fn next_met(
     rules: &Rules,
     now: i64,
 ) -> Option<String> {
+    // Seed each known address so a future mass meeting still attaches to an already known person.
+    let messages = p
+        .addresses
+        .iter()
+        .enumerate()
+        .map(|(i, a)| Message {
+            pointer: Pointer {
+                source: String::new(),
+                id: format!("seed/{i}"),
+                message_id: None,
+            },
+            date: Some(now),
+            from: Vec::new(),
+            recipients: vec![Mailbox::new(None, &a.address)],
+            sent: true,
+            list_id: None,
+            list_unsubscribe: false,
+            precedence: None,
+            auto_submitted: None,
+        })
+        .collect();
     let input = Input {
+        messages,
         events: ahead,
         cards,
-        ..Input::default()
     };
     let book = Book::build(input, rules, now.saturating_add(100 * 366 * 86_400));
     book.persons
@@ -1023,6 +1073,7 @@ fn next_met(
                 .any(|a| p.addresses.iter().any(|own| own.address == a.address))
         })
         .flat_map(|other| &other.timeline)
+        .filter(|i| i.kind == Kind::Meeting)
         .min_by_key(|i| i.when.unwrap_or(i64::MAX))
         .and_then(|i| view.written(i))
 }

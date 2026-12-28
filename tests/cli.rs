@@ -1051,3 +1051,101 @@ fn cards_find_searches_all_joined_source_cards() {
     let found = dir.json(&["cards", "--upcoming", "1y", "--find", "Middlebert"]);
     assert_eq!(found["total"], 1, "{found}");
 }
+
+#[test]
+fn now_day_uses_configured_zone_for_cards() {
+    let cards = vcard("d26", "Dec26 Example", "BDAY:19801226")
+        + &vcard("d27", "Dec27 Example", "BDAY:19801227");
+    let config = format!("zone = \"America/New_York\"\n{VCARDS}");
+    let dir = book("cards-ny", &config, &cards);
+    let out = Command::new(env!("CARGO_BIN_EXE_crmc"))
+        .args([
+            "--config",
+            "crmc.toml",
+            "--now",
+            "2026-12-27",
+            "--json",
+            "cards",
+            "--upcoming",
+            "0d",
+        ])
+        .current_dir(&dir.0)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["after"], "2026-12-27", "{answer}");
+    assert_eq!(answer["before"], "2026-12-27", "{answer}");
+    assert_eq!(answer["total"], 1, "{answer}");
+    assert_eq!(answer["from_cards"][0]["name"], "Dec27 Example", "{answer}");
+}
+
+#[test]
+fn cards_terminal_output_shows_incomplete() {
+    let cards =
+        vcard("a", "Anna Example", "BDAY:19800710") + &vcard("b", "Bea Example", "BDAY:19800711");
+    let dir = book(
+        "cards-incomplete",
+        &format!("max_cards = 1\n{VCARDS}"),
+        &cards,
+    );
+    let out = dir.text(&["cards", "--upcoming", "1y"]);
+    assert!(out.contains("incomplete"), "{out}");
+    assert!(out.contains("max_cards"), "{out}");
+}
+
+#[test]
+fn future_dated_anniversary_is_not_listed_a_year_early() {
+    let cards = vcard("w", "Future Wedding", "ANNIVERSARY:20270105");
+    let dir = book("future-anniv", VCARDS, &cards);
+    let run_on = |day: &str| -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_crmc"))
+            .args([
+                "--config",
+                "crmc.toml",
+                "--now",
+                day,
+                "--json",
+                "cards",
+                "--upcoming",
+                "14d",
+            ])
+            .current_dir(&dir.0)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let early = run_on("2026-01-01");
+    assert_eq!(early["total"], 0, "{early}");
+    assert_eq!(early["from_cards"], json!([]), "{early}");
+
+    let due = run_on("2026-12-27");
+    assert_eq!(due["total"], 1, "{due}");
+    assert_eq!(
+        due["from_cards"][0]["anniversaries"],
+        json!([{"kind": "wedding", "next": "2027-01-05", "year": 2027, "years": 0}]),
+        "{due}"
+    );
+}
+
+#[test]
+fn quiet_accepts_more_than_1000_days() {
+    let dir = Dir::example("quiet-1095d");
+    let out = dir.run(&["people", "--quiet", "1095d", "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["answer"], "people", "{answer}");
+}

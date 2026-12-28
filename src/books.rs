@@ -1102,9 +1102,13 @@ fn coming(a: &Value, from: Date) -> Option<(Date, Value)> {
             .or_else(|_| Date::new(year, month, day - 1))
             .ok()
     };
-    let mut next = on(from.year())?;
+    let start_year = match year {
+        Some(y) if y > i64::from(from.year()) => i16::try_from(y).ok()?,
+        _ => from.year(),
+    };
+    let mut next = on(start_year)?;
     if next < from {
-        next = on(from.year().checked_add(1)?)?;
+        next = on(start_year.checked_add(1)?)?;
     }
     let kind = match a["kind"].as_str() {
         Some("birth") => "birth",

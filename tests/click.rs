@@ -611,6 +611,11 @@ fn open_omits_empty_ids_and_keeps_unplaced_recurrence_id() {
                 json!({"uid": "ev-ok", "recurrenceId": ""}),
             ),
             event(
+                "placed-occ",
+                "2026-12-12T10:00:00",
+                json!({"uid": "ev-placed", "recurrenceId": "2026-12-12T09:00:00"}),
+            ),
+            event(
                 "bad-occ",
                 "2026-03-09T10:00:00",
                 json!({"uid": "ev-bad", "timeZone": "Mars/Olympus", "recurrenceId": "2026-03-09T10:00:00"}),
@@ -634,10 +639,19 @@ fn open_omits_empty_ids_and_keeps_unplaced_recurrence_id() {
         json!({"family": "cal", "kind": "event", "uid": "ev-ok"}),
         "{empty_rid}"
     );
+    let placed_occ = timeline
+        .iter()
+        .find(|i| i["id"] == "event/a/placed-occ")
+        .unwrap();
+    assert_eq!(
+        placed_occ["open"],
+        json!({"family": "cal", "kind": "event", "uid": "ev-placed", "recurrence_id": "2026-12-12T09:00:00"}),
+        "{placed_occ}"
+    );
     let unplaced = &p["from_events"]["not_placed"][0];
     assert_eq!(
         unplaced["open"],
-        json!({"family": "cal", "kind": "event", "uid": "ev-bad", "recurrence_id": "2026-03-09T10:00:00"}),
+        json!({"family": "cal", "kind": "event", "uid": "ev-bad"}),
         "{unplaced}"
     );
 }
@@ -677,4 +691,608 @@ fn mcp_descriptions_are_accurate_and_mark_event_ids_untrusted() {
     let people_desc = find("people")["description"].as_str().unwrap();
     assert!(people_desc.contains("after"), "{people_desc}");
     assert!(people_desc.contains("before"), "{people_desc}");
+}
+
+#[test]
+fn havana_before_and_st_johns_after_boundaries() {
+    let havana = Server::with("havana-bound", "America/Havana", |object| match object {
+        "Email" => vec![mail(
+            "m-hav",
+            "2020-11-01T04:30:00Z",
+            ME,
+            "havana@firm.example",
+        )],
+        _ => Vec::new(),
+    });
+    let res = havana.get("people", json!({"before": "2020-10-31"}));
+    assert!(
+        !each(&res["people"], "address").contains(&"havana@firm.example"),
+        "{res}"
+    );
+
+    let st_johns = Server::with("stjohns-bound", "America/St_Johns", |object| match object {
+        "Email" => vec![mail(
+            "m-stj",
+            "2009-11-01T03:00:00Z",
+            ME,
+            "stjohns@firm.example",
+        )],
+        _ => Vec::new(),
+    });
+    let res = st_johns.get("people", json!({"after": "2009-11-01"}));
+    assert!(
+        !each(&res["people"], "address").contains(&"stjohns@firm.example"),
+        "{res}"
+    );
+}
+
+#[test]
+fn next_met_keeps_upcoming_large_meeting_for_known_person() {
+    let server = Server::with("next-met-large", "Europe/Zurich", |object| match object {
+        "Email" => vec![
+            mail("m-large", "2026-10-01T09:00:00Z", ME, "large@firm.example"),
+            mail("m-none", "2026-10-02T09:00:00Z", ME, "none@firm.example"),
+        ],
+        "CalendarEvent" => {
+            let mut participants = serde_json::Map::new();
+            participants.insert(
+                "o".into(),
+                json!({"calendarAddress": format!("mailto:{ME}"), "roles": {"owner": true},
+                       "participationStatus": "accepted"}),
+            );
+            participants.insert(
+                "large".into(),
+                json!({"calendarAddress": "mailto:large@firm.example",
+                       "participationStatus": "accepted"}),
+            );
+            for i in 1..=20 {
+                participants.insert(
+                    format!("g{i}"),
+                    json!({"calendarAddress": format!("mailto:g{i}@firm.example"),
+                           "participationStatus": "accepted"}),
+                );
+            }
+            let mut cancelled_participants = participants.clone();
+            cancelled_participants.insert(
+                "none".into(),
+                json!({"calendarAddress": "mailto:none@firm.example",
+                       "participationStatus": "accepted"}),
+            );
+            vec![
+                json!({
+                    "id": "large-next", "uid": "ev-large-next", "title": "All Hands",
+                    "start": "2027-01-10T10:00:00", "timeZone": "Europe/Zurich", "duration": "PT1H",
+                    "organizerCalendarAddress": format!("mailto:{ME}"),
+                    "participants": participants,
+                }),
+                json!({
+                    "id": "large-cancelled", "uid": "ev-large-cancelled", "title": "Cancelled",
+                    "status": "cancelled",
+                    "start": "2027-01-08T10:00:00", "timeZone": "Europe/Zurich", "duration": "PT1H",
+                    "organizerCalendarAddress": format!("mailto:{ME}"),
+                    "participants": cancelled_participants,
+                }),
+            ]
+        }
+        _ => Vec::new(),
+    });
+    let large = server.get("person", json!({"who": "large@firm.example"}));
+    assert_eq!(
+        large["person"]["next_met"], "2027-01-10T10:00+01:00",
+        "{large}"
+    );
+    let none = server.get("person", json!({"who": "none@firm.example"}));
+    assert!(none["person"]["next_met"].is_null(), "{none}");
+}
+
+#[test]
+fn detached_occurrence_replaces_series_occurrence() {
+    let server = Server::with("detached-replace", "Europe/Zurich", |object| match object {
+        "CalendarEvent" => vec![event(
+            "weekly-moved",
+            "2026-12-29T14:00:00",
+            json!({"uid": "ev-weekly", "recurrenceId": "2026-12-28T14:00:00"}),
+        )],
+        _ => Vec::new(),
+    });
+    let anna = server.get("person", json!({"who": ANNA}));
+    assert_eq!(
+        anna["person"]["next_met"], "2026-12-29T14:00+01:00",
+        "{anna}"
+    );
+}
+
+#[test]
+fn quoted_name_matches_whole_words_only() {
+    let server = Server::with("whole-words", "Europe/Zurich", |object| match object {
+        "Email" => vec![json!({
+            "id": "m-lt", "mailboxIds": {"s": true}, "messageId": ["m-lt@example.org"],
+            "receivedAt": "2026-10-01T09:00:00Z",
+            "from": [{"email": ME}],
+            "to": [{"name": "Leena Tanner", "email": "lt@firm.example"}],
+            "subject": "hello"
+        })],
+        _ => Vec::new(),
+    });
+    let refused = server.refused("person", json!({"who": "Ann Lee"}));
+    assert!(refused.contains("no person matches"), "{refused}");
+    let found = server.get("person", json!({"who": "Leena Tanner"}));
+    assert_eq!(found["person"]["address"], "lt@firm.example", "{found}");
+    let flipped = server.get("person", json!({"who": "Tanner, Leena"}));
+    assert_eq!(flipped["person"]["address"], "lt@firm.example", "{flipped}");
+}
+
+#[test]
+fn received_only_keeps_different_senders_with_same_message_id() {
+    let server = Server::with(
+        "recv-only-dup-mid",
+        "Europe/Zurich",
+        |object| match object {
+            "Email" => vec![
+                json!({
+                    "id": "m-may", "mailboxIds": {"i": true}, "messageId": ["shared@dup.example"],
+                    "receivedAt": "2026-05-10T10:00:00Z",
+                    "from": [{"email": "may@a.example"}],
+                    "to": [{"email": ME}],
+                    "subject": "may"
+                }),
+                json!({
+                    "id": "m-july", "mailboxIds": {"i": true}, "messageId": ["shared@dup.example"],
+                    "receivedAt": "2026-07-10T10:00:00Z",
+                    "from": [{"email": "july@b.example"}],
+                    "to": [{"email": ME}],
+                    "subject": "july"
+                }),
+                json!({
+                    "id": "m-july-copy", "mailboxIds": {"i": true}, "messageId": ["shared@dup.example"],
+                    "receivedAt": "2026-07-10T10:00:00Z",
+                    "from": [{"email": "july@b.example"}],
+                    "to": [{"email": ME}],
+                    "subject": "july copy"
+                }),
+            ],
+            _ => Vec::new(),
+        },
+    );
+    let res = server.get(
+        "people",
+        json!({"include": "received_only", "after": "2026-06-01"}),
+    );
+    let addrs = each(&res["people"], "address");
+    assert!(addrs.contains(&"july@b.example"), "{res}");
+    assert!(!addrs.contains(&"may@a.example"), "{res}");
+    let july = res["people"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["address"] == "july@b.example")
+        .unwrap();
+    assert_eq!(july["received"], 1, "{res}");
+}
+
+#[test]
+fn multi_account_jmap_omits_ambiguous_mail_open() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let base = url.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut read = BufReader::new(&stream);
+            let (mut path, mut length) = (String::new(), 0);
+            loop {
+                let mut line = String::new();
+                if read.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if path.is_empty() {
+                    path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+                } else if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut sent = vec![0; length];
+            let _ = read.read_exact(&mut sent);
+            let mail_cap = json!({"urn:ietf:params:jmap:mail": {}});
+            let body = if path == "/.well-known/jmap" {
+                json!({
+                    "capabilities": {"urn:ietf:params:jmap:core": {}, "urn:ietf:params:jmap:mail": {}},
+                    "accounts": {
+                        "a": {"name": "a@example.org", "isPersonal": true, "isReadOnly": false, "accountCapabilities": mail_cap},
+                        "b": {"name": "b@example.org", "isPersonal": true, "isReadOnly": false, "accountCapabilities": mail_cap}
+                    },
+                    "apiUrl": format!("{base}/api/"), "downloadUrl": format!("{base}/dl/"),
+                    "uploadUrl": format!("{base}/up/"), "state": "s"
+                })
+            } else {
+                let request: Value = serde_json::from_slice(&sent).unwrap();
+                let answers: Vec<Value> = request["methodCalls"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|c| {
+                        let name = c[0].as_str().unwrap();
+                        let args = &c[1];
+                        let acct = args["accountId"].as_str().unwrap_or("a");
+                        let (object, what) = name.split_once('/').unwrap();
+                        let all = match object {
+                            "Mailbox" => vec![
+                                json!({"id": "s", "name": "Sent", "role": "sent"}),
+                                json!({"id": "i", "name": "Inbox", "role": "inbox"}),
+                            ],
+                            "Email" if acct == "a" => vec![json!({
+                                "id": "m1", "mailboxIds": {"s": true}, "messageId": ["a-m1@example.org"],
+                                "receivedAt": "2026-12-01T09:00:00Z", "from": [{"email": "a@example.org"}],
+                                "to": [{"email": ANNA}], "subject": "from a"
+                            })],
+                            "Email" => vec![json!({
+                                "id": "m1", "mailboxIds": {"s": true}, "messageId": ["b-m1@example.org"],
+                                "receivedAt": "2026-12-02T09:00:00Z", "from": [{"email": "b@example.org"}],
+                                "to": [{"email": ANNA}], "subject": "from b"
+                            })],
+                            _ => Vec::new(),
+                        };
+                        let first = args["position"].as_u64().unwrap_or(0) == 0 && args["anchor"].is_null();
+                        let list: Vec<Value> = match what {
+                            "get" => match args["ids"].as_array() {
+                                Some(ids) => all.iter().filter(|o| ids.contains(&o["id"])).cloned().collect(),
+                                None => all.clone(),
+                            },
+                            _ => Vec::new(),
+                        };
+                        let ids: Vec<Value> = match what {
+                            "query" if first => all.iter().map(|o| o["id"].clone()).collect(),
+                            _ => Vec::new(),
+                        };
+                        json!([name, {
+                            "accountId": acct, "state": "s", "queryState": "s", "oldState": "s", "newState": "s",
+                            "list": list, "ids": ids, "notFound": [], "created": [], "updated": [], "destroyed": [],
+                            "position": args["position"].as_u64().unwrap_or(0), "total": all.len(),
+                            "hasMoreChanges": false, "canCalculateChanges": false
+                        }, c[2]])
+                    })
+                    .collect();
+                json!({"methodResponses": answers, "sessionState": "s"})
+            };
+            let body = body.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("multi-acct-open-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = format!(
+        "zone = \"Europe/Zurich\"\n[rules]\nown = [\"a@example.org\", \"b@example.org\"]\n\
+         [[source]]\nname = \"live\"\nkind = \"jmap\"\nurl = \"{url}\"\n\
+         user = \"a@example.org\"\npassword = \"env:PATH\"\n\
+         accounts = [\"a@example.org\", \"b@example.org\"]\n"
+    );
+    std::fs::write(dir.join("crmc.toml"), config).unwrap();
+    let server = Server(dir);
+    let p = server.get("person", json!({"who": ANNA, "kind": "mail"}));
+    let timeline = p["person"]["timeline"].as_array().unwrap();
+    let a_entry = timeline.iter().find(|i| i["id"] == "email/a/m1").unwrap();
+    let b_entry = timeline.iter().find(|i| i["id"] == "email/b/m1").unwrap();
+    assert!(a_entry.get("open").is_none(), "{a_entry}");
+    assert!(b_entry.get("open").is_none(), "{b_entry}");
+}
+
+#[test]
+fn uuid_jmap_email_id_omits_open() {
+    let uuid_id = "12345678-1234-4123-8123-123456789abc";
+    let server = Server::with(
+        "uuid-email-open",
+        "Europe/Zurich",
+        move |object| match object {
+            "Email" => vec![mail(uuid_id, "2026-12-10T09:00:00Z", ME, ANNA)],
+            _ => Vec::new(),
+        },
+    );
+    let p = server.get("person", json!({"who": ANNA, "kind": "mail"}));
+    let timeline = p["person"]["timeline"].as_array().unwrap();
+    let uuid_entry = timeline
+        .iter()
+        .find(|i| i["id"] == format!("email/a/{uuid_id}"))
+        .unwrap();
+    assert!(uuid_entry.get("open").is_none(), "{uuid_entry}");
+    let normal_entry = timeline.iter().find(|i| i["id"] == "email/a/m6").unwrap();
+    assert_eq!(
+        normal_entry["open"],
+        json!({"family": "cml", "kind": "message", "source": "live", "id": "m6"}),
+        "{normal_entry}"
+    );
+}
+
+#[test]
+fn unplaced_detached_event_omits_recurrence_id_in_check() {
+    let server = Server::with("check-ev-bad", "Europe/Zurich", |object| match object {
+        "CalendarEvent" => vec![event(
+            "bad-occ",
+            "2026-03-09T10:00:00",
+            json!({"uid": "ev-bad", "timeZone": "Mars/Olympus", "recurrenceId": "2026-03-09T10:00:00"}),
+        )],
+        _ => Vec::new(),
+    });
+    let check = server.get("check", json!({}));
+    let unplaced = &check["from_events"]["not_placed"][0];
+    assert_eq!(
+        unplaced["open"],
+        json!({"family": "cal", "kind": "event", "uid": "ev-bad"}),
+        "{unplaced}"
+    );
+}
+
+#[test]
+fn meeting_open_text_distinguishes_uid_with_space_from_recurrence_id() {
+    let server = Server::with(
+        "meeting-open-quote",
+        "Europe/Zurich",
+        |object| match object {
+            "CalendarEvent" => vec![
+                event(
+                    "space-uid",
+                    "2026-06-01T09:00:00",
+                    json!({"uid": "brief 2026-06-01T09:00:00"}),
+                ),
+                event(
+                    "real-occ",
+                    "2026-06-01T09:00:00",
+                    json!({"uid": "brief", "recurrenceId": "2026-06-01T09:00:00"}),
+                ),
+            ],
+            _ => Vec::new(),
+        },
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_crmc"))
+        .args([
+            "--config",
+            "crmc.toml",
+            "--now",
+            "2026-12-27",
+            "person",
+            ANNA,
+            "--kind",
+            "meeting",
+            "--limit",
+            "50",
+        ])
+        .current_dir(&server.0)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains(r#"cal "brief 2026-06-01T09:00:00""#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#"cal "brief" "2026-06-01T09:00:00""#),
+        "{text}"
+    );
+}
+
+#[test]
+fn open_entries_accepted_by_sister_tools() {
+    let calc_bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../calc/target/debug/calc");
+    let cmlc_bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cmlc/target/debug/cmlc");
+    if !calc_bin.is_file() || !cmlc_bin.is_file() {
+        eprintln!("skipped: sister binaries not present");
+        return;
+    }
+    let uuid_id = "12345678-1234-4123-8123-123456789abc";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let base = url.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut read = BufReader::new(&stream);
+            let (mut path, mut length) = (String::new(), 0);
+            loop {
+                let mut line = String::new();
+                if read.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if path.is_empty() {
+                    path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+                } else if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut sent = vec![0; length];
+            let _ = read.read_exact(&mut sent);
+            let has = json!({"urn:ietf:params:jmap:mail": {}, "urn:ietf:params:jmap:calendars": {},
+                "urn:ietf:params:jmap:contacts": {}});
+            let body = if path == "/.well-known/jmap" {
+                let mut capabilities = has.clone();
+                capabilities["urn:ietf:params:jmap:core"] = json!({});
+                json!({
+                    "capabilities": capabilities,
+                    "primaryAccounts": {
+                        "urn:ietf:params:jmap:mail": "a",
+                        "urn:ietf:params:jmap:calendars": "a",
+                        "urn:ietf:params:jmap:contacts": "a"
+                    },
+                    "accounts": {"a": {"name": ME, "isPersonal": true, "isReadOnly": false,
+                        "accountCapabilities": has}},
+                    "apiUrl": format!("{base}/api/"), "downloadUrl": format!("{base}/dl/"),
+                    "uploadUrl": format!("{base}/up/"), "state": "s"
+                })
+            } else {
+                let request: Value = serde_json::from_slice(&sent).unwrap();
+                let answers: Vec<Value> = request["methodCalls"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|c| {
+                        let name = c[0].as_str().unwrap();
+                        let args = &c[1];
+                        let (object, what) = name.split_once('/').unwrap();
+                        let all = match object {
+                            "Mailbox" => vec![
+                                json!({"id": "s", "name": "Sent", "role": "sent"}),
+                                json!({"id": "i", "name": "Inbox", "role": "inbox"}),
+                            ],
+                            "Calendar" => vec![json!({
+                                "id": "cal1", "name": "Main", "isSubscribed": true, "isVisible": true,
+                                "includeInAvailability": "all", "timeZone": "Europe/Zurich"
+                            })],
+                            "Email" => {
+                                let mut m = mail("m6", "2026-12-01T09:00:00Z", ME, ANNA);
+                                m["threadId"] = json!("t6");
+                                m["size"] = json!(12);
+                                m["bodyValues"] = json!({"b": {"value": "hello"}});
+                                m["textBody"] = json!([{"partId": "b", "type": "text/plain"}]);
+                                let mut u = mail(uuid_id, "2026-12-02T09:00:00Z", ME, ANNA);
+                                u["threadId"] = json!("tu");
+                                u["size"] = json!(12);
+                                u["bodyValues"] = json!({"b": {"value": "uuid"}});
+                                u["textBody"] = json!([{"partId": "b", "type": "text/plain"}]);
+                                vec![m, u]
+                            }
+                            "CalendarEvent" => {
+                                let mut past = event("past", "2026-04-01T10:00:00", json!({}));
+                                past["calendarIds"] = json!({"cal1": true});
+                                let mut weekly = event(
+                                    "weekly",
+                                    "2026-11-02T14:00:00",
+                                    json!({"recurrenceRule": {"frequency": "weekly", "count": 10}}),
+                                );
+                                weekly["calendarIds"] = json!({"cal1": true});
+                                let mut moved = event(
+                                    "weekly-moved",
+                                    "2026-12-29T14:00:00",
+                                    json!({"uid": "ev-weekly", "recurrenceId": "2026-12-28T14:00:00"}),
+                                );
+                                moved["calendarIds"] = json!({"cal1": true});
+                                let mut bad = event(
+                                    "bad-occ",
+                                    "2026-03-09T10:00:00",
+                                    json!({"uid": "ev-bad", "timeZone": "Mars/Olympus", "recurrenceId": "2026-03-09T10:00:00"}),
+                                );
+                                bad["calendarIds"] = json!({"cal1": true});
+                                vec![past, weekly, moved, bad]
+                            }
+                            _ => Vec::new(),
+                        };
+                        let first = args["position"].as_u64().unwrap_or(0) == 0 && args["anchor"].is_null();
+                        let list: Vec<Value> = match what {
+                            "get" => match args["ids"].as_array() {
+                                Some(ids) => all.iter().filter(|o| ids.contains(&o["id"])).cloned().collect(),
+                                None => all.clone(),
+                            },
+                            _ => Vec::new(),
+                        };
+                        let ids: Vec<Value> = match what {
+                            "query" if first => all.iter().map(|o| o["id"].clone()).collect(),
+                            _ => Vec::new(),
+                        };
+                        json!([name, {
+                            "accountId": "a", "state": "s", "queryState": "s", "oldState": "s", "newState": "s",
+                            "list": list, "ids": ids, "notFound": [], "created": [], "updated": [], "destroyed": [],
+                            "position": args["position"].as_u64().unwrap_or(0), "total": all.len(),
+                            "hasMoreChanges": false, "canCalculateChanges": false
+                        }, c[2]])
+                    })
+                    .collect();
+                json!({"methodResponses": answers, "sessionState": "s"})
+            };
+            let body = body.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let dir =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("sister-open-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("crmc.toml"),
+        format!(
+            "zone = \"Europe/Zurich\"\n[rules]\nown = [\"{ME}\"]\n\
+             [[source]]\nname = \"live\"\nkind = \"jmap\"\nurl = \"{url}\"\n\
+             user = \"{ME}\"\npassword = \"env:PATH\"\naccounts = [\"{ME}\"]\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("cmlc.toml"),
+        format!(
+            "zone = \"Europe/Zurich\"\n[[source]]\nname = \"live\"\nkind = \"jmap\"\n\
+             url = \"{url}\"\nuser = \"{ME}\"\npassword = \"env:PATH\"\naccount = \"{ME}\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("calc.toml"),
+        format!(
+            "zone = \"Europe/Zurich\"\n[[source]]\nurl = \"{url}\"\n\
+             user = \"{ME}\"\npassword = \"env:PATH\"\naccounts = [\"{ME}\"]\n"
+        ),
+    )
+    .unwrap();
+    let server = Server(dir);
+    let person = server.get("person", json!({"who": ANNA, "limit": 50}));
+    let check = server.get("check", json!({}));
+    let mut opens = Vec::new();
+    for entry in person["person"]["timeline"].as_array().unwrap() {
+        if let Some(open) = entry.get("open") {
+            opens.push(open.clone());
+        }
+    }
+    for entry in check["from_events"]["not_placed"].as_array().unwrap() {
+        if let Some(open) = entry.get("open") {
+            opens.push(open.clone());
+        }
+    }
+    assert!(!opens.is_empty(), "expected open entries");
+
+    let call_sister = |bin: &Path, config: &str, tool: &str, args: &Value| -> Value {
+        let mut child = Command::new(bin)
+            .args(["--config", config, "mcp"])
+            .current_dir(&server.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": {"name": tool, "arguments": args}});
+        writeln!(child.stdin.take().unwrap(), "{req}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    for open in &opens {
+        let (bin, config, tool) = match open["family"].as_str() {
+            Some("cml") => (cmlc_bin.as_path(), "cmlc.toml", "show"),
+            Some("cal") => (calc_bin.as_path(), "calc.toml", "event"),
+            other => panic!("unexpected family {other:?} in {open}"),
+        };
+        let reply = call_sister(bin, config, tool, open);
+        assert_eq!(
+            reply["result"]["isError"], false,
+            "sister {tool} rejected {open}: {reply}"
+        );
+    }
 }
