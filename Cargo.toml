@@ -13,8 +13,8 @@ cmll = { git = "https://git.corbet.ch/corbet-mail/cmll.git", rev = "a885a7ea2a5f
 calz = { git = "https://git.corbet.ch/corbet-cal/calz.git", rev = "07ec0c6dfaa159050c7ff8ab1049e9919c93e853" }
 # Only for its feature: the zones built in, for systems that have none installed.
 jiff = { version = "1", features = ["tzdb-bundle-always"] }
-crmb = { git = "https://git.corbet.ch/corbet-crm/crmb.git", rev = "460c25a98a30dd642cda07da359c24f9a4202936" }
-crmg = { git = "https://git.corbet.ch/corbet-crm/crmg.git", rev = "2057c195cba30e03d8fb5fa1523073a7339f33e8" }
+crmb = { git = "https://git.corbet.ch/corbet-crm/crmb.git", rev = "82de97fe3758a25952d7068fe5d8a19baf4dda41" }
+crmg = { git = "https://git.corbet.ch/corbet-crm/crmg.git", rev = "e4b0d7b30fb381a5e7de52eae516220258a2f157" }
 crml = { git = "https://git.corbet.ch/corbet-crm/crml.git", rev = "e89ee066c3ad907b09738e6ab3c8bb27bdedc76e" }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
