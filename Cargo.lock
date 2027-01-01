@@ -195,7 +195,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cmll"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-mail/cmll.git?rev=a885a7ea2a5fa09f3d07453324e2ac589e79e89a#a885a7ea2a5fa09f3d07453324e2ac589e79e89a"
+source = "git+https://git.corbet.ch/corbet-mail/cmll.git?rev=01794d2cb2f545bf031cdd845a8b0ff65bba36a2#01794d2cb2f545bf031cdd845a8b0ff65bba36a2"
 dependencies = [
  "base64",
  "httpdate",
@@ -245,7 +245,7 @@ dependencies = [
 [[package]]
 name = "crm"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-crm/crm.git?rev=d8d6e2ac08257ebe5230d7f32fd2538214bd83dd#d8d6e2ac08257ebe5230d7f32fd2538214bd83dd"
+source = "git+https://git.corbet.ch/corbet-crm/crm.git?rev=a06796d2521af9273a5a8932415f28159e271a8a#a06796d2521af9273a5a8932415f28159e271a8a"
 dependencies = [
  "getrandom 0.4.4",
  "serde",
@@ -255,7 +255,7 @@ dependencies = [
 [[package]]
 name = "crmb"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-crm/crmb.git?rev=82de97fe3758a25952d7068fe5d8a19baf4dda41#82de97fe3758a25952d7068fe5d8a19baf4dda41"
+source = "git+https://git.corbet.ch/corbet-crm/crmb.git?rev=a92026c846d114a04ed791bb6d019c8e3ea4b675#a92026c846d114a04ed791bb6d019c8e3ea4b675"
 dependencies = [
  "cmll",
  "crm",
@@ -285,7 +285,7 @@ dependencies = [
 [[package]]
 name = "crmg"
 version = "0.1.0"
-source = "git+https://git.corbet.ch/corbet-crm/crmg.git?rev=e4b0d7b30fb381a5e7de52eae516220258a2f157#e4b0d7b30fb381a5e7de52eae516220258a2f157"
+source = "git+https://git.corbet.ch/corbet-crm/crmg.git?rev=c7e44bede5be18f972bfceef4d62f4806f88b3b0#c7e44bede5be18f972bfceef4d62f4806f88b3b0"
 dependencies = [
  "base64",
  "calcard",
